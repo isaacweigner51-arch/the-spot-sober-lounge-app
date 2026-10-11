@@ -2,23 +2,35 @@ extends Control
 
 
 const BG := Color("111111")
-const CARD := Color("5C1F1F")
-const GOLD := Color("D4AF37")
+const CARD := Color("460B16")
+const GOLD := Color("FFE36E")
 const TEXT := Color("f5f1e8")
-const MUTED := Color("aaa69d")
+const MUTED := Color("D7BCC1")
 const SHOP_API_URL := "https://thespotlounge.com/wp-json/wc/store/v1/products?per_page=100"
 const EVENTS_URL := "https://thespotlounge.com/wp-json/wp/v2/event?per_page=100&_embed=1"
 const MEMBERSHIP_API_URL := "https://thespotlounge.com/wp-json/wp/v2/search?search=Monthly&subtype=product&per_page=100"
 const MEETINGS_API_URL := "https://thespotlounge.com/wp-json/wp/v2/pages?slug=meetings"
-const ANDROID_VERSION_CODE := 7
+const ANDROID_VERSION_CODE := 9
+const ANDROID_VERSION_NAME := "7.1.0"
+const PHOENIX_UTC_OFFSET := -7 * 3600
+const EVENT_REFRESH_SECONDS := 300.0
+const MUSIC_PREFERENCE_VERSION := 2
 const ANDROID_UPDATE_URL := "https://isaacweigner51-arch.github.io/the-spot-sober-lounge-app/docs/android-update.json"
 const ANDROID_STORE_URL := "https://play.google.com/store/apps/details?id=com.thespot.soberlounge"
-const IOS_VERSION_CODE := 6
+const IOS_VERSION_CODE := 7
+const IOS_VERSION_NAME := "1.2"
 const IOS_STORE_URL := "https://apps.apple.com/app/id6812567344"
 
 
 var shop_request: HTTPRequest
 var shop_products: Array = []
+var shop_load_error := ""
+var shop_active_category := "All"
+var shop_product_page := 0
+const SHOP_PAGE_SIZE := 8
+var product_image_queue: Array[Dictionary] = []
+var product_image_active: Dictionary = {}
+var product_image_timer: Timer
 var content: VBoxContainer
 var title_label: Label
 var nav: HBoxContainer
@@ -28,6 +40,19 @@ var main_scroll: ScrollContainer
 var events_request: HTTPRequest
 var events_data: Array = []
 var event_schedule_cache: Dictionary = {}
+var event_metadata: Dictionary = {}
+var event_detail_queue: Array = []
+var event_detail_active: Dictionary = {}
+var events_feed_pending: Array = []
+var events_feed_page := 1
+var events_refreshing := false
+var events_last_refresh_ticks := -1
+var events_last_error := ""
+var events_visible_signature := ""
+var meetings_last_updated := ""
+var shell_safe_root: MarginContainer
+var shell_bottom_fill: Panel
+var shell_margin: MarginContainer
 var membership_request: HTTPRequest
 var meetings_request: HTTPRequest
 var meetings_html: String = ""
@@ -37,6 +62,14 @@ var bg: TextureRect
 var background_music_player: AudioStreamPlayer
 var background_music_enabled := true
 var background_music_started := false
+var touch_scroll_tracking := false
+var touch_scroll_dragging := false
+var touch_scroll_index := -1
+var touch_scroll_start_y := 0.0
+var touch_scroll_start_value := 0.0
+var touch_scroll_velocity := 0.0
+var touch_scroll_pressed_button: BaseButton
+var touch_scroll_button_disabled_by_drag := false
 var update_request: HTTPRequest
 var update_check_is_manual := false
 
@@ -47,6 +80,7 @@ func _ready() -> void:
 	shop_request.request_completed.connect(_on_shop_request_completed)
 
 	events_request = HTTPRequest.new()
+	events_request.timeout = 15.0
 	add_child(events_request)
 	events_request.request_completed.connect(_on_events_request_completed)
 
@@ -65,12 +99,23 @@ func _ready() -> void:
 
 	_load_cached_live_data()
 	_build_shell()
+	_setup_background_music()
 	show_home()
 	_show_opening_screen()
 	meetings_request.request(MEETINGS_API_URL)
 
-	if not events_data.is_empty():
-		events_request.request(EVENTS_URL)
+	_load_event_metadata()
+	_refresh_events(true)
+	var refresh_timer := Timer.new()
+	refresh_timer.wait_time = EVENT_REFRESH_SECONDS
+	refresh_timer.timeout.connect(_refresh_events.bind(true))
+	add_child(refresh_timer)
+	refresh_timer.start()
+	var expiry_timer := Timer.new()
+	expiry_timer.wait_time = 30.0
+	expiry_timer.timeout.connect(_check_event_expiry)
+	add_child(expiry_timer)
+	expiry_timer.start()
 
 	if OS.get_name() == "Android" or OS.get_name() == "iOS":
 		_check_for_app_update.call_deferred(false)
@@ -317,6 +362,7 @@ func _show_opening_screen() -> void:
 	)
 
 	await enter_button.pressed
+	_start_background_music()
 	button_pulse.kill()
 	enter_button.disabled = true
 	Input.vibrate_handheld(60)
@@ -332,7 +378,7 @@ func _show_opening_screen() -> void:
 	entrance_sound.play()
 	var flash := ColorRect.new()
 	flash.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	flash.color = Color("#F5C542")
+	flash.color = GOLD
 	flash.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	flash.modulate.a = 0.0
 	flash.z_index = 100
@@ -362,8 +408,8 @@ func _show_opening_screen() -> void:
 	left_door.z_index = 200
 
 	var left_door_style := StyleBoxFlat.new()
-	left_door_style.bg_color = Color("#26050B")
-	left_door_style.border_color = Color("#FFE36E")
+	left_door_style.bg_color = CARD
+	left_door_style.border_color = Color("#A8783F")
 	left_door_style.border_width_right = 3
 	left_door_style.shadow_color = Color(0, 0, 0, 0.85)
 	left_door_style.shadow_size = 12
@@ -384,8 +430,8 @@ func _show_opening_screen() -> void:
 	right_door.z_index = 200
 
 	var right_door_style := StyleBoxFlat.new()
-	right_door_style.bg_color = Color("#26050B")
-	right_door_style.border_color = Color("#FFE36E")
+	right_door_style.bg_color = CARD
+	right_door_style.border_color = Color("#A8783F")
 	right_door_style.border_width_left = 3
 	right_door_style.shadow_color = Color(0, 0, 0, 0.85)
 	right_door_style.shadow_size = 12
@@ -413,15 +459,15 @@ func _show_opening_screen() -> void:
 	)
 	welcome_overlay.add_theme_color_override(
 		"font_color",
-		Color("#FFF0B5")
+		GOLD
 	)
 	welcome_overlay.add_theme_color_override(
 		"font_outline_color",
-		Color("#B60920")
+		Color("#26050B")
 	)
 	welcome_overlay.add_theme_constant_override(
 		"outline_size",
-		8
+		2
 	)
 	welcome_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	welcome_overlay.modulate.a = 0.0
@@ -530,8 +576,7 @@ func _show_opening_screen() -> void:
 	).set_delay(0.32)
 
 	await door_tween.finished
-	splash.queue_free()
-	_start_background_music()
+	splash.queue_free()	
 	
 func _load_cached_live_data() -> void:
 	if FileAccess.file_exists("user://meetings_cache.json"):
@@ -622,7 +667,7 @@ func _build_shell() -> void:
 	add_child(bg)
 
 	var background_tint := ColorRect.new()
-	background_tint.color = Color(0.02, 0.01, 0.015, 0.32)
+	background_tint.color = Color(0.06, 0.005, 0.015, 0.76)
 	background_tint.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	background_tint.set_anchors_and_offsets_preset(
 		Control.PRESET_FULL_RECT
@@ -662,6 +707,8 @@ func _build_shell() -> void:
 	add_child(bottom_safe_fill)
 
 	var safe_root := MarginContainer.new()
+	shell_safe_root = safe_root
+	shell_bottom_fill = bottom_safe_fill
 	safe_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	add_child(safe_root)
 
@@ -675,6 +722,7 @@ func _build_shell() -> void:
 	get_viewport().size_changed.connect(
 		func():
 			_apply_safe_area(safe_root, bottom_safe_fill)
+			_update_content_width()
 	)
 
 	call_deferred(
@@ -684,7 +732,7 @@ func _build_shell() -> void:
 	)
 
 	var header := VBoxContainer.new()
-	header.custom_minimum_size.y = 14
+	header.custom_minimum_size.y = 0
 	header.add_theme_constant_override("separation", 2)
 	root.add_child(header)
 
@@ -700,6 +748,7 @@ func _build_shell() -> void:
 	title_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	title_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	root.add_child(title_label)
+	title_label.visible = false
 
 	var scroll := ScrollContainer.new()
 	main_scroll = scroll
@@ -711,13 +760,19 @@ func _build_shell() -> void:
 
 	content = VBoxContainer.new()
 	content.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	content.add_theme_constant_override("separation", 12)
-	scroll.add_child(content)
+	content.add_theme_constant_override("separation", 10)
+	shell_margin = MarginContainer.new()
+	shell_margin.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	shell_margin.add_theme_constant_override("margin_top", 12)
+	shell_margin.add_theme_constant_override("margin_bottom", 18)
+	shell_margin.add_child(content)
+	scroll.add_child(shell_margin)
+	_update_content_width()
 
 	nav = HBoxContainer.new()
-	nav.custom_minimum_size.y = 84
+	nav.custom_minimum_size.y = 64
 	nav.alignment = BoxContainer.ALIGNMENT_CENTER
-	nav.add_theme_constant_override("separation", 6)
+	nav.add_theme_constant_override("separation", 2)
 	root.add_child(nav)
 
 	_nav_button("Home", show_home)
@@ -725,267 +780,80 @@ func _build_shell() -> void:
 	_nav_button("Events", show_events)
 	_nav_button("Shop", show_shop)
 	_nav_button("More", show_more)
+	get_tree().node_added.connect(_configure_scroll_node)
+	_configure_scroll_branch(shell_margin)
 
 func _nav_button(label: String, action: Callable) -> void:
-	var b := Button.new()
-
-	b.toggle_mode = true
-	b.button_group = nav_button_group
-	b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	b.custom_minimum_size = Vector2(0, 76)
-	b.text = ""
-
-	# ---------- INACTIVE BUTTON STYLE ----------
-	var nav_style := StyleBoxFlat.new()
-	nav_style.bg_color = Color.from_rgba8(74, 22, 27, 255)
-	nav_style.border_color = Color.from_rgba8(212, 175, 55, 255)
-	nav_style.set_border_width_all(2)
-
-	nav_style.corner_radius_top_left = 14
-	nav_style.corner_radius_top_right = 14
-	nav_style.corner_radius_bottom_left = 14
-	nav_style.corner_radius_bottom_right = 14
-
-	nav_style.shadow_color = Color(0, 0, 0, 0.55)
-	nav_style.shadow_size = 6
-
-	b.add_theme_stylebox_override("normal", nav_style)
-	b.add_theme_stylebox_override("hover", nav_style)
-
-
-	# ---------- ACTIVE BUTTON STYLE ----------
-	var active_style := StyleBoxFlat.new()
-	active_style.bg_color = Color.from_rgba8(182, 22, 39, 255)
-	active_style.border_color = Color.from_rgba8(255, 210, 63, 255)
-	active_style.set_border_width_all(3)
-
-	active_style.corner_radius_top_left = 16
-	active_style.corner_radius_top_right = 16
-	active_style.corner_radius_bottom_left = 16
-	active_style.corner_radius_bottom_right = 16
-
-	active_style.shadow_color = Color(0, 0, 0, 0.75)
-	active_style.shadow_size = 10
-
-	b.add_theme_stylebox_override("pressed", active_style)
-	b.add_theme_stylebox_override("hover_pressed", active_style)
-
-
-	# ---------- ICON + LABEL ----------
-	var icon_stack := VBoxContainer.new()
-	b.add_child(icon_stack)
-
-	icon_stack.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	icon_stack.alignment = BoxContainer.ALIGNMENT_CENTER
-	icon_stack.add_theme_constant_override("separation", 2)
-	icon_stack.mouse_filter = Control.MOUSE_FILTER_IGNORE
-
-
+	var button := Button.new()
+	button.toggle_mode = true
+	button.button_group = nav_button_group
+	button.set_meta("page", label)
+	button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	button.custom_minimum_size = Vector2(0, 64)
+	button.tooltip_text = label
+	var normal := _ui_style(Color("#31060D"), 10, 0)
+	var active := _ui_style(Color("#741326"), 10, 1)
+	active.border_color = Color("#A64A58")
+	button.add_theme_stylebox_override("normal", normal)
+	button.add_theme_stylebox_override("hover", active)
+	button.add_theme_stylebox_override("pressed", active)
+	button.add_theme_stylebox_override("hover_pressed", active)
+	button.add_theme_stylebox_override("focus", active)
+	var stack := VBoxContainer.new()
+	stack.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	stack.alignment = BoxContainer.ALIGNMENT_CENTER
+	stack.add_theme_constant_override("separation", 2)
+	stack.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	button.add_child(stack)
 	var icon := NavIcon.new()
 	icon.setup(label.to_lower())
-	icon_stack.add_child(icon)
-
-	icon.custom_minimum_size = Vector2(34, 34)
+	icon.custom_minimum_size = Vector2(26, 26)
 	icon.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
-	icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
-
-
-	var nav_label := Label.new()
-	nav_label.text = label
-	nav_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	nav_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	nav_label.add_theme_font_size_override("font_size", 12)
-	nav_label.add_theme_color_override(
-		"font_color",
-		Color.from_rgba8(212, 175, 55, 255)
-	)
-	nav_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-
-	icon_stack.add_child(nav_label)
-
-
-	# ---------- HOME STARTS SELECTED ----------
-	if label == "Home":
-		b.button_pressed = true
-
-		icon.icon_color = Color.from_rgba8(255, 224, 102, 255)
-		icon.queue_redraw()
-
-		nav_label.add_theme_color_override(
-			"font_color",
-			Color.WHITE
-		)
-
-
-	# ---------- CHANGE ICON COLORS WHEN TAB IS SELECTED ----------
-	b.pressed.connect(func():
-		for child in nav.get_children():
-			if child is Button:
-				var child_stack := child.get_child(0) as VBoxContainer
-				var child_icon := child_stack.get_child(0) as NavIcon
-				var child_label := child_stack.get_child(1) as Label
-
-				child_icon.icon_color = Color.from_rgba8(
-					212, 175, 55, 255
-				)
-				child_icon.queue_redraw()
-
-				child_label.add_theme_color_override(
-					"font_color",
-					Color.from_rgba8(212, 175, 55, 255)
-				)
-
-		var selected_stack := b.get_child(0) as VBoxContainer
-		var selected_icon := selected_stack.get_child(0) as NavIcon
-		var selected_label := selected_stack.get_child(1) as Label
-
-		selected_icon.icon_color = Color.from_rgba8(
-			255, 224, 102, 255
-		)
-		selected_icon.queue_redraw()
-
-		selected_label.add_theme_color_override(
-			"font_color",
-			Color.WHITE
-		)
-
-		action.call()
-	)
-
-
-	nav.add_child(b)
+	stack.add_child(icon)
+	var caption := _ui_label(label, 11, MUTED)
+	caption.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	stack.add_child(caption)
+	button.pressed.connect(action)
+	nav.add_child(button)
 
 func _clear(page_title: String) -> void:
-	title_label.visible = true
+	_cancel_product_images()
 	title_label.text = page_title
-	var title_style = StyleBoxFlat.new()
-	title_style.bg_color = Color("#B83A4B")
-	title_style.border_color = Color("#D4AF37")
-	title_style.set_border_width_all(3)
-	title_style.corner_radius_top_left = 14
-	title_style.corner_radius_top_right = 14
-	title_style.corner_radius_bottom_left = 14
-	title_style.corner_radius_bottom_right = 14
-	title_style.content_margin_top = 8
-	title_style.content_margin_bottom = 8
-
-	title_label.add_theme_stylebox_override("normal", title_style)
-	title_label.add_theme_color_override("font_color", Color("#F3D36A"))
-	title_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	title_label.custom_minimum_size = Vector2(0, 50)
+	title_label.visible = false
+	for child in content.get_children():
+		content.remove_child(child)
+		child.queue_free()
+	main_scroll.scroll_vertical = 0
 	bg.modulate = Color.WHITE
-	for c in content.get_children(): c.queue_free()
-	content.add_spacer(false)
+	_sync_navigation(page_title)
 
-func _add_page_header(
-	page_title: String,
-	subtitle_text: String,
-	icon_name: String,
-	badge_text: String
-) -> void:
-	var header_panel := PanelContainer.new()
-	header_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	header_panel.custom_minimum_size.y = 104
-	header_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
-
-	var header_style := StyleBoxFlat.new()
-	header_style.bg_color = Color("#5B0715")
-	header_style.border_color = Color("#FFE36E")
-	header_style.set_border_width_all(2)
-	header_style.border_width_left = 6
-	header_style.set_corner_radius_all(15)
-	header_style.shadow_color = Color(0, 0, 0, 0.72)
-	header_style.shadow_size = 10
-	header_style.shadow_offset = Vector2(0, 4)
-	header_style.content_margin_left = 14
-	header_style.content_margin_right = 12
-	header_style.content_margin_top = 13
-	header_style.content_margin_bottom = 13
-	header_panel.add_theme_stylebox_override("panel", header_style)
-	content.add_child(header_panel)
-
-	var header_row := HBoxContainer.new()
-	header_row.add_theme_constant_override("separation", 12)
-	header_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	header_panel.add_child(header_row)
-
-	var icon_badge := PanelContainer.new()
-	icon_badge.custom_minimum_size = Vector2(58, 58)
-	icon_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
-
-	var icon_style := StyleBoxFlat.new()
-	icon_style.bg_color = Color("#A9152D")
-	icon_style.border_color = Color("#FFE36E")
-	icon_style.set_border_width_all(2)
-	icon_style.set_corner_radius_all(29)
-	icon_badge.add_theme_stylebox_override("panel", icon_style)
-	header_row.add_child(icon_badge)
-
-	var header_icon := NavIcon.new()
-	header_icon.setup(icon_name)
-	header_icon.icon_color = Color("#FFE36E")
-	header_icon.custom_minimum_size = Vector2(40, 40)
-	header_icon.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
-	header_icon.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	header_icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	icon_badge.add_child(header_icon)
-
-	var heading_stack := VBoxContainer.new()
-	heading_stack.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	heading_stack.alignment = BoxContainer.ALIGNMENT_CENTER
-	heading_stack.add_theme_constant_override("separation", 2)
-	heading_stack.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	header_row.add_child(heading_stack)
-
-	var heading := Label.new()
-	heading.text = page_title
-	heading.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	heading.custom_minimum_size.x = 0
-	heading.add_theme_font_size_override("font_size", 24)
-	heading.add_theme_color_override("font_color", Color("#FFF0B5"))
-	heading.add_theme_color_override(
-		"font_outline_color",
-		Color("#3A080E")
-	)
-	heading.add_theme_constant_override("outline_size", 3)
-	heading.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	heading_stack.add_child(heading)
-
-	var subtitle := Label.new()
-	subtitle.text = subtitle_text
-	subtitle.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	subtitle.custom_minimum_size.x = 0
-	subtitle.add_theme_font_size_override("font_size", 13)
-	subtitle.add_theme_color_override(
-		"font_color",
-		Color("#F5E9E1")
-	)
-	subtitle.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	heading_stack.add_child(subtitle)
-
-	var header_badge := PanelContainer.new()
-	header_badge.custom_minimum_size = Vector2(68, 48)
-	header_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
-
-	var badge_style := StyleBoxFlat.new()
-	badge_style.bg_color = Color("#E30620")
-	badge_style.border_color = Color("#FFE36E")
-	badge_style.set_border_width_all(2)
-	badge_style.set_corner_radius_all(10)
-	header_badge.add_theme_stylebox_override("panel", badge_style)
-	header_row.add_child(header_badge)
-
-	var badge_label := Label.new()
-	badge_label.text = badge_text
-	badge_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	badge_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	badge_label.add_theme_font_size_override("font_size", 10)
-	badge_label.add_theme_color_override(
-		"font_color",
-		Color("#FFF0B5")
-	)
-	badge_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	header_badge.add_child(badge_label)
+func _add_page_header(page_title: String, subtitle_text: String, icon_name: String, _badge_text: String) -> void:
+	var panel := PanelContainer.new()
+	panel.add_theme_stylebox_override("panel", _ui_style(Color("#5B0715"), 12, 1, 14))
+	content.add_child(panel)
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 12)
+	panel.add_child(row)
+	if icon_name == "home":
+		var logo := TextureRect.new()
+		logo.texture = load("res://assets/Spotlogo.png")
+		logo.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		logo.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+		logo.custom_minimum_size = Vector2(52, 52)
+		row.add_child(logo)
+	else:
+		var icon := NavIcon.new()
+		icon.setup(icon_name)
+		icon.icon_color = GOLD
+		icon.custom_minimum_size = Vector2(36, 36)
+		icon.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		row.add_child(icon)
+	var box := VBoxContainer.new()
+	box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	box.add_theme_constant_override("separation", 4)
+	row.add_child(box)
+	box.add_child(_ui_label(page_title.capitalize(), 23, TEXT))
+	box.add_child(_ui_label(subtitle_text, 13, MUTED))
 
 func _animate_section(panel: Control) -> void:
 	await get_tree().process_frame
@@ -1295,91 +1163,44 @@ func _section(text: String, body: String, button_text := "", url := "") -> void:
 			b.pressed.connect(func(): OS.shell_open(url))
 
 func show_home() -> void:
-	_clear("")
+	_clear("Welcome Home")
 	title_label.visible = false
 	_add_page_header(
-		"WELCOME HOME",
+		"Welcome Home",
 		"Welcome back to your community.",
 		"home",
-		"THE\nSPOT"
+		""
 	)
 
-	title_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	title_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	title_label.custom_minimum_size.y = 56
-	title_label.add_theme_font_size_override("font_size", 27)
-	title_label.add_theme_color_override("font_color", Color("#FFE06A"))
-	title_label.add_theme_color_override("font_outline_color", Color("#3A080E"))
-	title_label.add_theme_constant_override("outline_size", 6)
-
-	var title_style := StyleBoxFlat.new()
-	title_style.bg_color = Color("#C91932")
-	title_style.border_color = Color("#FFE06A")
-	title_style.set_border_width_all(3)
-	title_style.corner_radius_top_left = 15
-	title_style.corner_radius_top_right = 15
-	title_style.corner_radius_bottom_left = 15
-	title_style.corner_radius_bottom_right = 15
-	title_style.shadow_color = Color(0, 0, 0, 0.7)
-	title_style.shadow_size = 10
-	title_style.shadow_offset = Vector2(0, 3)
-	title_style.content_margin_left = 12
-	title_style.content_margin_right = 12
-	title_style.content_margin_top = 6
-	title_style.content_margin_bottom = 6
-	title_label.add_theme_stylebox_override("normal", title_style)
-
-	var hero_panel := PanelContainer.new()
-	hero_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	hero_panel.modulate.a = 0.0
-	hero_panel.scale = Vector2(0.98, 0.98)
-
-	var hero_style := StyleBoxFlat.new()
-	hero_style.bg_color = Color(0.035, 0.025, 0.025, 0.88)
-	hero_style.border_color = Color("#D4AF37")
-	hero_style.set_border_width_all(2)
-	hero_style.corner_radius_top_left = 16
-	hero_style.corner_radius_top_right = 16
-	hero_style.corner_radius_bottom_left = 16
-	hero_style.corner_radius_bottom_right = 16
-	hero_style.shadow_color = Color(0, 0, 0, 0.6)
-	hero_style.shadow_size = 10
-	hero_style.shadow_offset = Vector2(0, 3)
-	hero_style.content_margin_left = 12
-	hero_style.content_margin_right = 12
-	hero_style.content_margin_top = 10
-	hero_style.content_margin_bottom = 12
-	hero_panel.add_theme_stylebox_override("panel", hero_style)
-	content.add_child(hero_panel)
-	_animate_section(hero_panel)
-
-	var hero_box := VBoxContainer.new()
-	hero_box.add_theme_constant_override("separation", 6)
-	hero_panel.add_child(hero_box)
-
-	var sub := Label.new()
-	sub.text = "SOBER LOUNGE • SOBER STATE OF MIND"
-	sub.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	sub.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	sub.add_theme_font_size_override("font_size", 16)
-	sub.add_theme_color_override("font_color", Color("#FFE06A"))
-	sub.add_theme_color_override("font_outline_color", Color("#6E1823"))
-	sub.add_theme_constant_override("outline_size", 5)
-	hero_box.add_child(sub)
-
-	var hero_line := ColorRect.new()
-	hero_line.color = Color("#D4AF37")
-	hero_line.custom_minimum_size = Vector2(0, 2)
-	hero_line.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	hero_box.add_child(hero_line)
-
+	var hero := PanelContainer.new()
+	hero.clip_contents = true
+	hero.custom_minimum_size.y = 230
+	hero.add_theme_stylebox_override("panel", _ui_style(Color("#21050B"), 12, 1, 8))
+	content.add_child(hero)
+	var photo := TextureRect.new()
+	photo.texture = load("res://assets/spot_opening.png")
+	photo.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	photo.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
+	photo.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hero.add_child(photo)
+	var shade := ColorRect.new()
+	shade.color = Color(0.04, 0.01, 0.02, 0.18)
+	shade.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hero.add_child(shade)
+	var overlay := Control.new()
+	overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hero.add_child(overlay)
 	var logo := TextureRect.new()
 	logo.texture = load("res://assets/Spotlogo.png")
-	logo.custom_minimum_size = Vector2(0, 160)
 	logo.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	logo.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
-	hero_box.add_child(logo)
-	call_deferred("_animate_home_logo", logo)
+	logo.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	overlay.add_child(logo)
+	logo.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT)
+	logo.offset_left = -108
+	logo.offset_right = -12
+	logo.offset_top = 12
+	logo.offset_bottom = 108
 
 	_section(
 		"MORE THAN A MEETING",
@@ -1391,18 +1212,18 @@ func show_home() -> void:
 	) as PanelContainer
 
 	var more_feature_style := StyleBoxFlat.new()
-	more_feature_style.bg_color = Color("#4A0612")
-	more_feature_style.border_color = Color("#FFE36E")
-	more_feature_style.set_border_width_all(2)
-	more_feature_style.border_width_left = 7
-	more_feature_style.set_corner_radius_all(16)
+	more_feature_style.bg_color = CARD
+	more_feature_style.border_color = Color("#8D3A4C")
+	more_feature_style.set_border_width_all(1)
+	more_feature_style.border_width_left = 1
+	more_feature_style.set_corner_radius_all(12)
 	more_feature_style.shadow_color = Color(0, 0, 0, 0.75)
-	more_feature_style.shadow_size = 12
-	more_feature_style.shadow_offset = Vector2(0, 4)
-	more_feature_style.content_margin_left = 18
-	more_feature_style.content_margin_right = 16
-	more_feature_style.content_margin_top = 15
-	more_feature_style.content_margin_bottom = 16
+	more_feature_style.shadow_size = 2
+	more_feature_style.shadow_offset = Vector2(0, 1)
+	more_feature_style.content_margin_left = 14
+	more_feature_style.content_margin_right = 14
+	more_feature_style.content_margin_top = 12
+	more_feature_style.content_margin_bottom = 14
 	more_feature.add_theme_stylebox_override(
 		"panel",
 		more_feature_style
@@ -1418,279 +1239,39 @@ func show_home() -> void:
 	feature_eyebrow.add_theme_font_size_override("font_size", 11)
 	feature_eyebrow.add_theme_color_override(
 		"font_color",
-		Color("#E94B5F")
+		MUTED
 	)
 	more_feature_box.add_child(feature_eyebrow)
 	more_feature_box.move_child(feature_eyebrow, 0)
 
-	more_feature_title.add_theme_font_size_override("font_size", 25)
+	more_feature_box.add_theme_constant_override("separation", 7)
+	more_feature_title.text = "More Than a Meeting"
+	more_feature_body.text = more_feature_body.text.replace("\n\n", "\n")
+	more_feature_title.add_theme_font_size_override("font_size", 22)
 	more_feature_title.add_theme_color_override(
 		"font_color",
 		Color("#FFF0B5")
 	)
-	more_feature_title.add_theme_constant_override("outline_size", 4)
+	more_feature_title.add_theme_constant_override("outline_size", 0)
 
-	more_feature_line.color = Color("#E30620")
-	more_feature_line.custom_minimum_size.y = 3
+	more_feature_line.color = Color("#67303D")
+	more_feature_line.custom_minimum_size.y = 1
 
 	more_feature_body.add_theme_font_size_override("font_size", 16)
 	more_feature_body.add_theme_color_override(
 		"font_color",
 		Color("#FFF7F0")
 	)
-	more_feature_body.add_theme_constant_override("line_spacing", 5)
+	more_feature_body.add_theme_constant_override("line_spacing", 2)
 
-	var date: Dictionary = Time.get_date_dict_from_system()
-	var weekday: int = int(date.get("weekday", 0))
-	var day_names: Array[String] = [
-		"Sunday",
-		"Monday",
-		"Tuesday",
-		"Wednesday",
-		"Thursday",
-		"Friday",
-		"Saturday"
-	]
-	var today: String = day_names[weekday]
-
-	var today_panel := PanelContainer.new()
-	today_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	today_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	today_panel.modulate.a = 0.0
-	today_panel.scale = Vector2(0.98, 0.98)
-
-	var today_style := StyleBoxFlat.new()
-	today_style.bg_color = Color("#7A1F2A")
-	today_style.border_color = Color("#FFE06A")
-	today_style.set_border_width_all(3)
-	today_style.corner_radius_top_left = 16
-	today_style.corner_radius_top_right = 16
-	today_style.corner_radius_bottom_left = 16
-	today_style.corner_radius_bottom_right = 16
-	today_style.shadow_color = Color(0, 0, 0, 0.65)
-	today_style.shadow_size = 10
-	today_style.shadow_offset = Vector2(0, 3)
-	today_style.content_margin_left = 14
-	today_style.content_margin_right = 14
-	today_style.content_margin_top = 16
-	today_style.content_margin_bottom = 16
-	today_panel.add_theme_stylebox_override("panel", today_style)
-	content.add_child(today_panel)
-	_animate_section(today_panel)
-
-	var today_box := VBoxContainer.new()
-	today_box.add_theme_constant_override("separation", 10)
-	today_panel.add_child(today_box)
-
-	var today_title := Label.new()
-	today_title.text = "Today at The Spot — " + today
-	today_title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	today_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	today_title.add_theme_font_size_override("font_size", 20)
-	today_title.add_theme_color_override("font_color", Color("#FFE06A"))
-	today_title.add_theme_color_override("font_outline_color", Color("#3A080E"))
-	today_title.add_theme_constant_override("outline_size", 4)
-	today_box.add_child(today_title)
-
-	var today_line := ColorRect.new()
-	today_line.color = Color("#D4AF37")
-	today_line.custom_minimum_size = Vector2(0, 2)
-	today_line.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	today_box.add_child(today_line)
-
-	if meetings_data.is_empty():
-		var loading_label := Label.new()
-		loading_label.text = "Loading today's meetings..."
-		loading_label.add_theme_font_size_override("font_size", 16)
-		loading_label.add_theme_color_override("font_color", Color("#F5E9E1"))
-		today_box.add_child(loading_label)
-	else:
-		var meetings_found := 0
-
-		for meeting in meetings_data:
-			if str(meeting.get("day", "")) != today:
-				continue
-
-			meetings_found += 1
-
-			var meeting_time: String = str(meeting.get("time", ""))
-			var meeting_name: String = str(meeting.get("meeting", ""))
-			var meeting_room: String = str(meeting.get("room", ""))
-
-			meeting_name = meeting_name.replace("&amp;", "&")
-			meeting_name = meeting_name.replace("&#8216;", "'")
-			meeting_name = meeting_name.replace("&#8217;", "'")
-			meeting_name = meeting_name.replace("&#8211;", "-")
-
-			meeting_room = meeting_room.replace("&amp;", "&")
-			meeting_room = meeting_room.replace("&#8216;", "'")
-			meeting_room = meeting_room.replace("&#8217;", "'")
-			meeting_room = meeting_room.replace("&#8211;", "-")
-
-			var name_parts: PackedStringArray = meeting_name.split("|", false)
-			var display_name: String = meeting_name.strip_edges()
-			var detail_text := ""
-
-			if name_parts.size() > 0:
-				display_name = name_parts[0].strip_edges()
-
-			for detail_index in range(1, name_parts.size()):
-				var detail_piece: String = name_parts[detail_index].strip_edges()
-
-				if detail_piece == "":
-					continue
-
-				if detail_text != "":
-					detail_text += " • "
-
-				detail_text += detail_piece
-
-			if meeting_room != "":
-				if detail_text != "":
-					detail_text += " • "
-
-				detail_text += meeting_room
-
-			var meeting_row := PanelContainer.new()
-			meeting_row.mouse_filter = Control.MOUSE_FILTER_PASS
-			meeting_row.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
-			meeting_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-
-			var row_style := StyleBoxFlat.new()
-			row_style.bg_color = Color(0.20, 0.035, 0.055, 0.82)
-			row_style.border_color = Color("#D4AF37")
-			row_style.set_border_width_all(1)
-			row_style.border_width_left = 4
-			row_style.corner_radius_top_left = 10
-			row_style.corner_radius_top_right = 10
-			row_style.corner_radius_bottom_left = 10
-			row_style.corner_radius_bottom_right = 10
-			row_style.content_margin_left = 12
-			row_style.content_margin_right = 12
-			row_style.content_margin_top = 10
-			row_style.content_margin_bottom = 10
-			meeting_row.add_theme_stylebox_override("panel", row_style)
-			today_box.add_child(meeting_row)
-
-			meeting_row.mouse_entered.connect(
-				_set_home_meeting_row_hovered.bind(meeting_row, true)
-			)
-			meeting_row.mouse_exited.connect(
-				_set_home_meeting_row_hovered.bind(meeting_row, false)
-			)
-			meeting_row.gui_input.connect(
-				_on_home_meeting_row_input.bind(meeting_row)
-			)
-
-			var row_box := VBoxContainer.new()
-			row_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
-			row_box.add_theme_constant_override("separation", 3)
-			meeting_row.add_child(row_box)
-
-			var time_label := Label.new()
-			time_label.text = meeting_time
-			time_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-			time_label.add_theme_font_size_override("font_size", 16)
-			time_label.add_theme_color_override("font_color", Color("#FFE06A"))
-			time_label.add_theme_color_override(
-				"font_outline_color",
-				Color("#3A080E")
-			)
-			time_label.add_theme_constant_override("outline_size", 3)
-			row_box.add_child(time_label)
-
-			var meeting_label := Label.new()
-			meeting_label.text = display_name
-			meeting_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-			meeting_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-			meeting_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-			meeting_label.custom_minimum_size.x = 0
-			meeting_label.add_theme_font_size_override("font_size", 17)
-			meeting_label.add_theme_color_override(
-				"font_color",
-				Color("#FFF7F0")
-			)
-			row_box.add_child(meeting_label)
-
-			if detail_text != "":
-				var detail_label := Label.new()
-				detail_label.text = detail_text
-				detail_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-				detail_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-				detail_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-				detail_label.custom_minimum_size.x = 0
-				detail_label.add_theme_font_size_override("font_size", 13)
-				detail_label.add_theme_color_override(
-					"font_color",
-					Color("#D9C9C1")
-				)
-				row_box.add_child(detail_label)
-
-		if meetings_found == 0:
-			var empty_label := Label.new()
-			empty_label.text = "No meetings scheduled today."
-			empty_label.add_theme_font_size_override("font_size", 16)
-			empty_label.add_theme_color_override(
-				"font_color",
-				Color("#F5E9E1")
-			)
-			today_box.add_child(empty_label)
-
-	var schedule_button := Button.new()
-	schedule_button.text = "VIEW TODAY'S FULL SCHEDULE"
-	schedule_button.custom_minimum_size = Vector2(0, 50)
-	schedule_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	schedule_button.add_theme_font_size_override("font_size", 15)
-	schedule_button.add_theme_color_override(
-		"font_color",
-		Color("#FFE06A")
-	)
-	schedule_button.add_theme_color_override(
-		"font_hover_color",
-		Color.WHITE
-	)
-	schedule_button.add_theme_color_override(
-		"font_pressed_color",
-		Color.WHITE
-	)
-	schedule_button.add_theme_color_override(
-		"font_outline_color",
-		Color("#3A080E")
-	)
-	schedule_button.add_theme_constant_override("outline_size", 3)
-
-	var schedule_style := StyleBoxFlat.new()
-	schedule_style.bg_color = Color("#A9152D")
-	schedule_style.border_color = Color("#FFE06A")
-	schedule_style.set_border_width_all(2)
-	schedule_style.corner_radius_top_left = 10
-	schedule_style.corner_radius_top_right = 10
-	schedule_style.corner_radius_bottom_left = 10
-	schedule_style.corner_radius_bottom_right = 10
-	schedule_style.shadow_color = Color(0, 0, 0, 0.45)
-	schedule_style.shadow_size = 5
-	schedule_style.shadow_offset = Vector2(0, 2)
-
-	var schedule_hover := schedule_style.duplicate() as StyleBoxFlat
-	schedule_hover.bg_color = Color("#D21F3B")
-	schedule_hover.border_color = Color("#FFF09A")
-
-	var schedule_pressed := schedule_style.duplicate() as StyleBoxFlat
-	schedule_pressed.bg_color = Color("#741522")
-	schedule_pressed.shadow_size = 2
-
-	schedule_button.add_theme_stylebox_override("normal", schedule_style)
-	schedule_button.add_theme_stylebox_override("hover", schedule_hover)
-	schedule_button.add_theme_stylebox_override("pressed", schedule_pressed)
-	schedule_button.add_theme_stylebox_override("focus", schedule_hover)
-	schedule_button.pressed.connect(_open_today_meetings.bind(today))
-	today_box.add_child(schedule_button)
-
-	# Replace only the original Today card with the approved darker design.
-	content.remove_child(today_panel)
-	today_panel.queue_free()
+	var date := _phoenix_date()
+	var days := ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+	var today: String = days[int(date["weekday"])]
 	_build_today_at_spot_card(today)
-
+	var visit := _ui_text_card("Visit The Spot", "4220 W Northern Ave\nSuite 111 · Phoenix, Arizona")
+	_add_visit_photo(visit)
+	visit.add_child(_ui_action("Get Directions   ›", _show_map_choice))
+	# Keep the existing daily recovery thought, after the location card.
 	var recovery_thoughts: Array[String] = [
 		"Just for today, focus on the next right thing.",
 		"Recovery grows stronger every time you choose connection over isolation.",
@@ -1719,412 +1300,27 @@ func show_home() -> void:
 		recovery_thoughts.size()
 	)
 
-	_section(
-		"RECOVERY THOUGHT",
-		recovery_thoughts[thought_index]
-	)
-
-	var recovery_feature := content.get_child(
-		content.get_child_count() - 1
-	) as PanelContainer
-
-	var recovery_style := StyleBoxFlat.new()
-	recovery_style.bg_color = Color("#651126")
-	recovery_style.border_color = Color("#FFE36E")
-	recovery_style.set_border_width_all(2)
-	recovery_style.border_width_left = 7
-	recovery_style.set_corner_radius_all(16)
-	recovery_style.shadow_color = Color(0, 0, 0, 0.72)
-	recovery_style.shadow_size = 11
-	recovery_style.shadow_offset = Vector2(0, 4)
-	recovery_style.content_margin_left = 18
-	recovery_style.content_margin_right = 16
-	recovery_style.content_margin_top = 15
-	recovery_style.content_margin_bottom = 17
-	recovery_feature.add_theme_stylebox_override(
-		"panel",
-		recovery_style
-	)
-
-	var recovery_box := recovery_feature.get_child(0) as VBoxContainer
-	var recovery_title := recovery_box.get_child(0) as Label
-	var recovery_line := recovery_box.get_child(1) as ColorRect
-	var recovery_body := recovery_box.get_child(2) as Label
-
-	var recovery_eyebrow := Label.new()
-	recovery_eyebrow.text = "JUST FOR TODAY"
-	recovery_eyebrow.add_theme_font_size_override("font_size", 11)
-	recovery_eyebrow.add_theme_color_override(
-		"font_color",
-		Color("#E94B5F")
-	)
-	recovery_box.add_child(recovery_eyebrow)
-	recovery_box.move_child(recovery_eyebrow, 0)
-
-	recovery_title.add_theme_font_size_override("font_size", 25)
-	recovery_title.add_theme_color_override(
-		"font_color",
-		Color("#FFF0B5")
-	)
-	recovery_title.add_theme_constant_override("outline_size", 4)
-
-	recovery_line.color = Color("#FFE36E")
-	recovery_line.custom_minimum_size.y = 2
-
-	recovery_body.add_theme_font_size_override("font_size", 18)
-	recovery_body.add_theme_color_override(
-		"font_color",
-		Color("#FFF7F0")
-	)
-	recovery_body.add_theme_constant_override("line_spacing", 6)
-
-	_section(
-		"VISIT THE SPOT",
-		"4220 W Northern Ave, Suite 111\nPhoenix, Arizona",
-		"GET DIRECTIONS",
-		"https://www.google.com/maps/search/?api=1&query=4220+W+Northern+Ave+Suite+111+Phoenix+AZ"
-	)
-
-	var visit_feature := content.get_child(
-		content.get_child_count() - 1
-	) as PanelContainer
-	var directions_section_box := (
-		visit_feature.get_child(0) as VBoxContainer
-	)
-
-	var map_choice_button: Button = null
-
-	for directions_child in directions_section_box.get_children():
-		if directions_child is Button:
-			map_choice_button = directions_child as Button
-			break
-
-	if map_choice_button != null:
-		for direction_connection in (
-			map_choice_button.pressed.get_connections()
-		):
-			var connected_callable: Callable = (
-				direction_connection["callable"]
-			)
-
-			map_choice_button.pressed.disconnect(
-				connected_callable
-			)
-
-		map_choice_button.pressed.connect(
-			_show_map_choice
-		)
-
-
-	var visit_style := StyleBoxFlat.new()
-	visit_style.bg_color = Color("#3F0710")
-	visit_style.border_color = Color("#FFE36E")
-	visit_style.set_border_width_all(2)
-	visit_style.border_width_left = 7
-	visit_style.set_corner_radius_all(16)
-	visit_style.shadow_color = Color(0, 0, 0, 0.72)
-	visit_style.shadow_size = 11
-	visit_style.shadow_offset = Vector2(0, 4)
-	visit_style.content_margin_left = 18
-	visit_style.content_margin_right = 16
-	visit_style.content_margin_top = 15
-	visit_style.content_margin_bottom = 17
-	visit_feature.add_theme_stylebox_override(
-		"panel",
-		visit_style
-	)
-
-	var visit_box := visit_feature.get_child(0) as VBoxContainer
-	var visit_title := visit_box.get_child(0) as Label
-	var visit_line := visit_box.get_child(1) as ColorRect
-	var visit_body := visit_box.get_child(2) as Label
-	var visit_button := visit_box.get_child(3) as Button
-
-	var visit_eyebrow := Label.new()
-	visit_eyebrow.text = "COME SEE US"
-	visit_eyebrow.add_theme_font_size_override("font_size", 11)
-	visit_eyebrow.add_theme_color_override(
-		"font_color",
-		Color("#E94B5F")
-	)
-	visit_box.add_child(visit_eyebrow)
-	visit_box.move_child(visit_eyebrow, 0)
-
-	visit_title.add_theme_font_size_override("font_size", 25)
-	visit_title.add_theme_color_override(
-		"font_color",
-		Color("#FFF0B5")
-	)
-	visit_title.add_theme_constant_override("outline_size", 4)
-
-	visit_line.color = Color("#E30620")
-	visit_line.custom_minimum_size.y = 3
-
-	visit_body.add_theme_font_size_override("font_size", 17)
-	visit_body.add_theme_color_override(
-		"font_color",
-		Color("#FFF7F0")
-	)
-	visit_body.add_theme_constant_override("line_spacing", 5)
-
-	visit_button.custom_minimum_size.y = 56
-	visit_button.add_theme_font_size_override("font_size", 17)
-	visit_button.add_theme_color_override(
-		"font_color",
-		Color("#FFF0B5")
-	)
-
-	var visit_button_style := StyleBoxFlat.new()
-	visit_button_style.bg_color = Color("#E30620")
-	visit_button_style.border_color = Color("#FFE36E")
-	visit_button_style.set_border_width_all(2)
-	visit_button_style.set_corner_radius_all(12)
-	visit_button_style.shadow_color = Color(0, 0, 0, 0.50)
-	visit_button_style.shadow_size = 6
-	visit_button_style.shadow_offset = Vector2(0, 3)
-	visit_button.add_theme_stylebox_override(
-		"normal",
-		visit_button_style
-	)
-
-	var visit_hover := visit_button_style.duplicate() as StyleBoxFlat
-	visit_hover.bg_color = Color("#FF1733")
-	visit_button.add_theme_stylebox_override("hover", visit_hover)
-	visit_button.add_theme_stylebox_override("focus", visit_hover)
-
-	var visit_pressed := visit_button_style.duplicate() as StyleBoxFlat
-	visit_pressed.bg_color = Color("#9E071A")
-	visit_button.add_theme_stylebox_override(
-		"pressed",
-		visit_pressed
-	)
-
-	var bottom_space := Control.new()
-	bottom_space.custom_minimum_size.y = 24
-	content.add_child(bottom_space)
-
+	_ui_text_card("Recovery Thought", recovery_thoughts[thought_index])
 
 func _build_today_at_spot_card(today: String) -> void:
-	var today_card := PanelContainer.new()
-	today_card.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	today_card.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	today_card.modulate.a = 0.0
-	today_card.scale = Vector2(0.98, 0.98)
-
-	var card_style := StyleBoxFlat.new()
-	card_style.bg_color = Color("#5B0715")
-	card_style.border_color = Color("#FFE36E")
-	card_style.set_border_width_all(2)
-	card_style.set_corner_radius_all(12)
-	card_style.shadow_color = Color(0, 0, 0, 0.68)
-	card_style.shadow_size = 8
-	card_style.shadow_offset = Vector2(0, 3)
-	card_style.content_margin_left = 14
-	card_style.content_margin_right = 14
-	card_style.content_margin_top = 13
-	card_style.content_margin_bottom = 13
-	today_card.add_theme_stylebox_override("panel", card_style)
-	content.add_child(today_card)
-	_animate_section(today_card)
-
-	var card_box := VBoxContainer.new()
-	card_box.add_theme_constant_override("separation", 9)
-	today_card.add_child(card_box)
-
-	var header_row := HBoxContainer.new()
-	header_row.add_theme_constant_override("separation", 8)
-	card_box.add_child(header_row)
-
-	var card_title := Label.new()
-	card_title.text = "TODAY AT THE SPOT"
-	card_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	card_title.add_theme_font_size_override("font_size", 20)
-	card_title.add_theme_color_override("font_color", Color("#FFE9A0"))
-	card_title.add_theme_color_override("font_outline_color", Color("#3A080E"))
-	card_title.add_theme_constant_override("outline_size", 3)
-	header_row.add_child(card_title)
-
-	var update_text := Label.new()
-	update_text.text = "Updated moments ago"
-	update_text.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	update_text.add_theme_font_size_override("font_size", 12)
-	update_text.add_theme_color_override("font_color", Color("#D9C9C1"))
-	header_row.add_child(update_text)
-
-	var header_divider := ColorRect.new()
-	header_divider.color = Color("#FFE36E")
-	header_divider.custom_minimum_size = Vector2(0, 2)
-	header_divider.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	card_box.add_child(header_divider)
-
+	var panel := PanelContainer.new()
+	panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	panel.add_theme_stylebox_override("panel", _ui_style(Color("#21050B"), 12, 1, 12))
+	content.add_child(panel)
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 10)
+	panel.add_child(box)
+	box.add_child(_ui_label("Today at The Spot", 20, TEXT))
 	if meetings_data.is_empty():
-		var loading_text := Label.new()
-		loading_text.text = "Loading today's meetings..."
-		loading_text.add_theme_font_size_override("font_size", 16)
-		loading_text.add_theme_color_override("font_color", Color("#FFF7F0"))
-		card_box.add_child(loading_text)
-	else:
-		var meetings_found := 0
-
-		for meeting in meetings_data:
-			if str(meeting.get("day", "")) != today:
-				continue
-
-			meetings_found += 1
-			var meeting_time := str(meeting.get("time", ""))
-			var raw_name := str(meeting.get("meeting", ""))
-			var room_name := str(meeting.get("room", ""))
-			raw_name = raw_name.replace("&amp;", "&").replace("&#8216;", "'")
-			raw_name = raw_name.replace("&#8217;", "'").replace("&#8211;", "-")
-			room_name = room_name.replace("&amp;", "&").replace("&#8216;", "'")
-			room_name = room_name.replace("&#8217;", "'").replace("&#8211;", "-")
-
-			var name_parts: PackedStringArray = raw_name.split("|", false)
-			var display_name := raw_name.strip_edges()
-			var detail_parts := PackedStringArray()
-
-			if name_parts.size() > 0:
-				display_name = name_parts[0].strip_edges()
-
-			for detail_index in range(1, name_parts.size()):
-				var detail_piece := name_parts[detail_index].strip_edges()
-				if detail_piece != "":
-					detail_parts.append(detail_piece)
-
-			if room_name != "":
-				detail_parts.append(room_name)
-
-			var meeting_row := PanelContainer.new()
-			meeting_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-			meeting_row.mouse_filter = Control.MOUSE_FILTER_PASS
-			meeting_row.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
-
-			var row_style := StyleBoxFlat.new()
-			row_style.bg_color = Color(0.18, 0.01, 0.03, 0.30)
-			row_style.border_color = Color("#D4AF37")
-			row_style.border_width_bottom = 1
-			row_style.content_margin_left = 2
-			row_style.content_margin_right = 2
-			row_style.content_margin_top = 8
-			row_style.content_margin_bottom = 10
-			meeting_row.add_theme_stylebox_override("panel", row_style)
-			card_box.add_child(meeting_row)
-
-			meeting_row.mouse_entered.connect(
-				_set_home_meeting_row_hovered.bind(meeting_row, true)
-			)
-			meeting_row.mouse_exited.connect(
-				_set_home_meeting_row_hovered.bind(meeting_row, false)
-			)
-			meeting_row.gui_input.connect(
-				_on_home_meeting_row_input.bind(meeting_row)
-			)
-
-			var row_content := HBoxContainer.new()
-			row_content.mouse_filter = Control.MOUSE_FILTER_IGNORE
-			row_content.add_theme_constant_override("separation", 14)
-			meeting_row.add_child(row_content)
-
-			var time_badge := PanelContainer.new()
-			time_badge.custom_minimum_size = Vector2(72, 60)
-
-			var badge_style := StyleBoxFlat.new()
-			badge_style.bg_color = Color("#FFD768")
-			badge_style.border_color = Color("#FFE9A0")
-			badge_style.set_border_width_all(2)
-			badge_style.set_corner_radius_all(10)
-			badge_style.shadow_color = Color(0, 0, 0, 0.50)
-			badge_style.shadow_size = 5
-			badge_style.shadow_offset = Vector2(0, 2)
-			time_badge.add_theme_stylebox_override("panel", badge_style)
-			row_content.add_child(time_badge)
-
-			var formatted_time := meeting_time.replace(" ", "")
-			formatted_time = formatted_time.replace("AM", "\nAM")
-			formatted_time = formatted_time.replace("PM", "\nPM")
-
-			var badge_text := Label.new()
-			badge_text.text = formatted_time
-			badge_text.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-			badge_text.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-			badge_text.add_theme_font_size_override("font_size", 17)
-			badge_text.add_theme_color_override("font_color", Color("#3A080E"))
-			time_badge.add_child(badge_text)
-
-			var meeting_info := VBoxContainer.new()
-			meeting_info.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-			meeting_info.alignment = BoxContainer.ALIGNMENT_CENTER
-			meeting_info.add_theme_constant_override("separation", 4)
-			row_content.add_child(meeting_info)
-
-			var name_text := Label.new()
-			name_text.text = display_name.to_upper()
-			name_text.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-			name_text.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-			name_text.custom_minimum_size.x = 0
-			name_text.add_theme_font_size_override("font_size", 20)
-			name_text.add_theme_color_override("font_color", Color("#FFF7F0"))
-			meeting_info.add_child(name_text)
-
-			if not detail_parts.is_empty():
-				var meeting_detail_text := Label.new()
-				meeting_detail_text.text = " • ".join(detail_parts)
-				meeting_detail_text.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-				meeting_detail_text.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-				meeting_detail_text.custom_minimum_size.x = 0
-				meeting_detail_text.add_theme_font_size_override("font_size", 15)
-				meeting_detail_text.add_theme_color_override("font_color", Color("#FFE9A0"))
-				meeting_info.add_child(meeting_detail_text)
-
-		if meetings_found == 0:
-			var empty_text := Label.new()
-			empty_text.text = "No meetings scheduled today."
-			empty_text.add_theme_font_size_override("font_size", 16)
-			empty_text.add_theme_color_override("font_color", Color("#FFF7F0"))
-			card_box.add_child(empty_text)
-
-	var schedule_button := Button.new()
-	schedule_button.mouse_filter = Control.MOUSE_FILTER_PASS
-	schedule_button.mouse_force_pass_scroll_events = true
-	schedule_button.focus_mode = Control.FOCUS_NONE
-	schedule_button.text = "VIEW TODAY'S FULL SCHEDULE"
-	schedule_button.custom_minimum_size = Vector2(0, 56)
-	schedule_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	schedule_button.add_theme_font_size_override("font_size", 16)
-	schedule_button.add_theme_color_override("font_color", Color("#FFF7F0"))
-	schedule_button.add_theme_color_override("font_hover_color", Color.WHITE)
-	schedule_button.add_theme_color_override("font_pressed_color", Color.WHITE)
-
-	var button_style := StyleBoxFlat.new()
-	button_style.bg_color = Color("#E30620")
-	button_style.border_color = Color("#FFE36E")
-	button_style.set_border_width_all(2)
-	button_style.set_corner_radius_all(11)
-	button_style.shadow_color = Color(0, 0, 0, 0.45)
-	button_style.shadow_size = 5
-	button_style.shadow_offset = Vector2(0, 2)
-	schedule_button.add_theme_stylebox_override("normal", button_style)
-
-	var hover_style := button_style.duplicate() as StyleBoxFlat
-	hover_style.bg_color = Color("#FF1733")
-	schedule_button.add_theme_stylebox_override("hover", hover_style)
-
-	var pressed_style := button_style.duplicate() as StyleBoxFlat
-	pressed_style.bg_color = Color("#9E071A")
-	schedule_button.add_theme_stylebox_override("pressed", pressed_style)
-	schedule_button.pressed.connect(_open_today_meetings.bind(today))
-	card_box.add_child(schedule_button)
-	
-	# Let every non-button part of this card pass swipes to main_scroll.
-	today_card.propagate_call(
-		"set_mouse_filter",
-		[Control.MOUSE_FILTER_IGNORE],
-		true
-	)
-
-# Keep the schedule button tappable while allowing events to pass upward.
-	schedule_button.mouse_filter = Control.MOUSE_FILTER_PASS
-	schedule_button.mouse_force_pass_scroll_events = true
+		box.add_child(_ui_label("Loading today's meetings...", 14, MUTED))
+		return
+	var found := 0
+	for meeting in meetings_data:
+		if meeting is Dictionary and str(meeting.get("day", "")) == today:
+			box.add_child(_ui_meeting_row(meeting, true))
+			found += 1
+	if found == 0:
+		box.add_child(_ui_label("No meetings scheduled today.", 14, MUTED))
 
 func _animate_home_logo(logo: TextureRect) -> void:
 	if not is_instance_valid(logo):
@@ -2208,150 +1404,40 @@ func _open_today_meetings(day_name: String) -> void:
 	show_meetings()
 
 func show_meetings() -> void:
-	_clear("")
-	title_label.visible = false
-	main_scroll.scroll_vertical = 0
-
-
-	var days: Array[String] = [
-		"Sunday",
-		"Monday",
-		"Tuesday",
-		"Wednesday",
-		"Thursday",
-		"Friday",
-		"Saturday"
-	]
-
-	var page_margin := MarginContainer.new()
-	page_margin.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	page_margin.add_theme_constant_override("margin_left", 10)
-	page_margin.add_theme_constant_override("margin_right", 10)
-	page_margin.add_theme_constant_override("margin_top", 10)
-	page_margin.add_theme_constant_override("margin_bottom", 18)
-	content.add_child(page_margin)
-
-	var page_box := VBoxContainer.new()
-	page_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	page_box.add_theme_constant_override("separation", 12)
-	page_margin.add_child(page_box)
-
-	# Branded Meetings header.
-	var header_panel := PanelContainer.new()
-	header_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	header_panel.custom_minimum_size.y = 104
-
-	var header_style := StyleBoxFlat.new()
-	header_style.bg_color = Color("#5B0715")
-	header_style.border_color = Color("#FFE36E")
-	header_style.set_border_width_all(2)
-	header_style.border_width_left = 6
-	header_style.set_corner_radius_all(15)
-	header_style.shadow_color = Color(0, 0, 0, 0.72)
-	header_style.shadow_size = 10
-	header_style.shadow_offset = Vector2(0, 4)
-	header_style.content_margin_left = 14
-	header_style.content_margin_right = 12
-	header_style.content_margin_top = 13
-	header_style.content_margin_bottom = 13
-	header_panel.add_theme_stylebox_override("panel", header_style)
-	page_box.add_child(header_panel)
-
-	var header_row := HBoxContainer.new()
-	header_row.add_theme_constant_override("separation", 12)
-	header_panel.add_child(header_row)
-
-	var icon_badge := PanelContainer.new()
-	icon_badge.custom_minimum_size = Vector2(58, 58)
-	var icon_badge_style := StyleBoxFlat.new()
-	icon_badge_style.bg_color = Color("#A9152D")
-	icon_badge_style.border_color = Color("#FFE36E")
-	icon_badge_style.set_border_width_all(2)
-	icon_badge_style.set_corner_radius_all(29)
-	icon_badge.add_theme_stylebox_override("panel", icon_badge_style)
-	header_row.add_child(icon_badge)
-
-	var meeting_icon := NavIcon.new()
-	meeting_icon.setup("meetings")
-	meeting_icon.icon_color = Color("#FFE36E")
-	meeting_icon.custom_minimum_size = Vector2(40, 40)
-	meeting_icon.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
-	meeting_icon.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	meeting_icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	icon_badge.add_child(meeting_icon)
-
-	var heading_stack := VBoxContainer.new()
-	heading_stack.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	heading_stack.alignment = BoxContainer.ALIGNMENT_CENTER
-	heading_stack.add_theme_constant_override("separation", 2)
-	header_row.add_child(heading_stack)
-
-	var heading := Label.new()
-	heading.text = "MEETINGS"
-	heading.add_theme_font_size_override("font_size", 27)
-	heading.add_theme_color_override("font_color", Color("#FFF0B5"))
-	heading.add_theme_color_override("font_outline_color", Color("#3A080E"))
-	heading.add_theme_constant_override("outline_size", 3)
-	heading_stack.add_child(heading)
-
-	var subtitle := Label.new()
-	subtitle.text = "Find your people. Keep showing up."
-	subtitle.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	subtitle.custom_minimum_size.x = 0
-	subtitle.add_theme_font_size_override("font_size", 13)
-	subtitle.add_theme_color_override("font_color", Color("#F5E9E1"))
-	heading_stack.add_child(subtitle)
-
-	var live_badge := PanelContainer.new()
-	live_badge.custom_minimum_size = Vector2(68, 48)
-	var live_style := StyleBoxFlat.new()
-	live_style.bg_color = Color("#E30620")
-	live_style.border_color = Color("#FFE36E")
-	live_style.set_border_width_all(2)
-	live_style.set_corner_radius_all(10)
-	live_badge.add_theme_stylebox_override("panel", live_style)
-	header_row.add_child(live_badge)
-
-	var live_text := Label.new()
-	live_text.text = "LIVE\nSCHEDULE"
-	live_text.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	live_text.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	live_text.add_theme_font_size_override("font_size", 10)
-	live_text.add_theme_color_override("font_color", Color("#FFF0B5"))
-	live_badge.add_child(live_text)
-
-	# Keep the day dropdown, with styling that matches the cards.
-	var day_dropdown := OptionButton.new()
-	day_dropdown.custom_minimum_size = Vector2(0, 56)
-	day_dropdown.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	day_dropdown.alignment = HORIZONTAL_ALIGNMENT_CENTER
-	day_dropdown.add_theme_font_size_override("font_size", 18)
-	day_dropdown.add_theme_color_override("font_color", Color("#FFE9A0"))
+	_clear("Meetings")
+	_add_page_header("Meetings", "Find your people. Keep showing up.", "meetings", "")
+	var days := ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+	var picker := OptionButton.new()
+	picker.custom_minimum_size = Vector2(0, 56)
+	picker.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	picker.alignment = HORIZONTAL_ALIGNMENT_CENTER
+	picker.add_theme_font_size_override("font_size", 18)
+	picker.add_theme_color_override("font_color", TEXT)
 
 	var dropdown_style := StyleBoxFlat.new()
-	dropdown_style.bg_color = Color("#710E20")
-	dropdown_style.border_color = Color("#FFE36E")
-	dropdown_style.set_border_width_all(2)
+	dropdown_style.bg_color = CARD
+	dropdown_style.border_color = Color("#8D3A4C")
+	dropdown_style.set_border_width_all(1)
 	dropdown_style.set_corner_radius_all(12)
 	dropdown_style.shadow_color = Color(0, 0, 0, 0.50)
-	dropdown_style.shadow_size = 6
+	dropdown_style.shadow_size = 2
 	dropdown_style.shadow_offset = Vector2(0, 2)
-	day_dropdown.add_theme_stylebox_override("normal", dropdown_style)
+	picker.add_theme_stylebox_override("normal", dropdown_style)
 
 	var dropdown_hover := dropdown_style.duplicate() as StyleBoxFlat
-	dropdown_hover.bg_color = Color("#92142A")
-	day_dropdown.add_theme_stylebox_override("hover", dropdown_hover)
-	day_dropdown.add_theme_stylebox_override("pressed", dropdown_hover)
+	dropdown_hover.bg_color = Color("#5B1423")
+	picker.add_theme_stylebox_override("hover", dropdown_hover)
+	picker.add_theme_stylebox_override("pressed", dropdown_hover)
 
 	for day_name in days:
-		day_dropdown.add_item(day_name)
+		picker.add_item(day_name)
 			# Style the dropdown's opened menu.
-	var day_popup := day_dropdown.get_popup()
+	var day_popup := picker.get_popup()
 
 	var popup_panel_style := StyleBoxFlat.new()
-	popup_panel_style.bg_color = Color("#5B0715")
-	popup_panel_style.border_color = Color("#FFE36E")
-	popup_panel_style.set_border_width_all(2)
+	popup_panel_style.bg_color = CARD
+	popup_panel_style.border_color = Color("#8D3A4C")
+	popup_panel_style.set_border_width_all(1)
 	popup_panel_style.set_corner_radius_all(10)
 	popup_panel_style.content_margin_left = 8
 	popup_panel_style.content_margin_right = 8
@@ -2363,7 +1449,7 @@ func show_meetings() -> void:
 	)
 
 	var popup_hover_style := StyleBoxFlat.new()
-	popup_hover_style.bg_color = Color("#E30620")
+	popup_hover_style.bg_color = Color("#5B1423")
 	popup_hover_style.set_corner_radius_all(8)
 	day_popup.add_theme_stylebox_override(
 		"hover",
@@ -2373,7 +1459,7 @@ func show_meetings() -> void:
 	day_popup.add_theme_font_size_override("font_size", 18)
 	day_popup.add_theme_color_override(
 		"font_color",
-		Color("#FFF0B5")
+		TEXT
 	)
 	day_popup.add_theme_color_override(
 		"font_hover_color",
@@ -2381,521 +1467,28 @@ func show_meetings() -> void:
 	)
 	day_popup.add_theme_color_override(
 		"font_separator_color",
-		Color("#FFE36E")
+		Color("#8D3A4C")
 	)
 	day_popup.add_theme_constant_override("v_separation", 10)
 
-	var selected_index := days.find(selected_meeting_day)
-	if selected_index >= 0:
-		day_dropdown.select(selected_index)
-
-	day_dropdown.item_selected.connect(
-		func(index: int):
-			selected_meeting_day = days[index]
-			show_meetings()
-	)
-	page_box.add_child(day_dropdown)
-
+	picker.select(maxi(0, days.find(selected_meeting_day)))
+	picker.item_selected.connect(func(index: int): _select_meeting_day(days[index]))
+	content.add_child(picker)
 	if meetings_data.is_empty():
 		if meetings_request.get_http_client_status() == HTTPClient.STATUS_DISCONNECTED:
 			meetings_request.request(MEETINGS_API_URL)
-
-		var loading_panel := PanelContainer.new()
-		loading_panel.custom_minimum_size.y = 90
-		loading_panel.add_theme_stylebox_override("panel", dropdown_style)
-		page_box.add_child(loading_panel)
-
-		var loading_label := Label.new()
-		loading_label.text = "Loading meetings..."
-		loading_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		loading_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-		loading_label.add_theme_font_size_override("font_size", 17)
-		loading_label.add_theme_color_override("font_color", Color("#FFF7F0"))
-		loading_panel.add_child(loading_label)
+		content.add_child(_ui_label("Loading meetings...", 15, MUTED))
 		return
-
-	var meetings_found := 0
-
+	var found := 0
 	for meeting in meetings_data:
-		var meeting_day := str(meeting.get("day", ""))
-		if meeting_day != selected_meeting_day:
-			continue
+		if meeting is Dictionary and str(meeting.get("day", "")) == selected_meeting_day:
+			content.add_child(_ui_meeting_row(meeting, false))
+			found += 1
+	if found == 0:
+		content.add_child(_ui_label("No meetings scheduled for " + selected_meeting_day + ".", 15, MUTED))
+	if not meetings_last_updated.is_empty():
+		content.add_child(_ui_label("Schedule refreshed " + meetings_last_updated, 12, MUTED))
 
-		meetings_found += 1
-		var meeting_time := str(meeting.get("time", ""))
-		var raw_name := str(meeting.get("meeting", ""))
-		var meeting_room := str(meeting.get("room", ""))
-
-		raw_name = raw_name.replace("&amp;", "&").replace("&#8216;", "'")
-		raw_name = raw_name.replace("&#8217;", "'").replace("&#8211;", "-")
-		meeting_room = meeting_room.replace("&amp;", "&").replace("&#8216;", "'")
-		meeting_room = meeting_room.replace("&#8217;", "'").replace("&#8211;", "-")
-
-		var name_parts: PackedStringArray = raw_name.split("|", false)
-		var display_name := raw_name.strip_edges()
-		var detail_parts := PackedStringArray()
-
-		if name_parts.size() > 0:
-			display_name = name_parts[0].strip_edges()
-
-		for detail_index in range(1, name_parts.size()):
-			var detail_piece := name_parts[detail_index].strip_edges()
-			if detail_piece != "":
-				detail_parts.append(detail_piece)
-
-		if meeting_room != "":
-			detail_parts.append(meeting_room)
-
-		var meeting_panel := PanelContainer.new()
-		meeting_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		meeting_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		meeting_panel.custom_minimum_size.y = 94
-		meeting_panel.modulate.a = 0.0
-		meeting_panel.scale = Vector2(0.98, 0.98)
-
-		var meeting_style := StyleBoxFlat.new()
-		meeting_style.bg_color = Color("#5B0715")
-		meeting_style.border_color = Color("#FFE36E")
-		meeting_style.set_border_width_all(2)
-		meeting_style.set_corner_radius_all(12)
-		meeting_style.shadow_color = Color(0, 0, 0, 0.62)
-		meeting_style.shadow_size = 7
-		meeting_style.shadow_offset = Vector2(0, 3)
-		meeting_style.content_margin_left = 12
-		meeting_style.content_margin_right = 12
-		meeting_style.content_margin_top = 11
-		meeting_style.content_margin_bottom = 11
-		meeting_panel.add_theme_stylebox_override("panel", meeting_style)
-		page_box.add_child(meeting_panel)
-		_animate_section(meeting_panel)
-
-		var meeting_row := HBoxContainer.new()
-		meeting_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		meeting_row.add_theme_constant_override("separation", 14)
-		meeting_panel.add_child(meeting_row)
-
-		var time_badge := PanelContainer.new()
-		time_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		time_badge.custom_minimum_size = Vector2(72, 68)
-		var time_style := StyleBoxFlat.new()
-		time_style.bg_color = Color("#FFD768")
-		time_style.border_color = Color("#FFE9A0")
-		time_style.set_border_width_all(2)
-		time_style.set_corner_radius_all(10)
-		time_style.shadow_color = Color(0, 0, 0, 0.50)
-		time_style.shadow_size = 5
-		time_style.shadow_offset = Vector2(0, 2)
-		time_badge.add_theme_stylebox_override("panel", time_style)
-		meeting_row.add_child(time_badge)
-
-		var formatted_time := meeting_time.replace(" ", "")
-		formatted_time = formatted_time.replace("AM", "\nAM")
-		formatted_time = formatted_time.replace("PM", "\nPM")
-
-		var time_label := Label.new()
-		time_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		time_label.text = formatted_time
-		time_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		time_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-		time_label.add_theme_font_size_override("font_size", 18)
-		time_label.add_theme_color_override("font_color", Color("#3A080E"))
-		time_badge.add_child(time_label)
-
-		var meeting_info := VBoxContainer.new()
-		meeting_info.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		meeting_info.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		meeting_info.alignment = BoxContainer.ALIGNMENT_CENTER
-		meeting_info.add_theme_constant_override("separation", 5)
-		meeting_row.add_child(meeting_info)
-
-		var name_label := Label.new()
-		name_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		name_label.text = display_name.to_upper()
-		name_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-		name_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		name_label.custom_minimum_size.x = 0
-		name_label.add_theme_font_size_override("font_size", 20)
-		name_label.add_theme_color_override("font_color", Color("#FFF7F0"))
-		meeting_info.add_child(name_label)
-
-		if not detail_parts.is_empty():
-			var detail_label := Label.new()
-			detail_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-			detail_label.text = " • ".join(detail_parts)
-			detail_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-			detail_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-			detail_label.custom_minimum_size.x = 0
-			detail_label.add_theme_font_size_override("font_size", 14)
-			detail_label.add_theme_color_override("font_color", Color("#FFE9A0"))
-			meeting_info.add_child(detail_label)
-
-	if meetings_found == 0:
-		var empty_panel := PanelContainer.new()
-		empty_panel.custom_minimum_size.y = 94
-		empty_panel.add_theme_stylebox_override("panel", dropdown_style)
-		page_box.add_child(empty_panel)
-
-		var empty_label := Label.new()
-		empty_label.text = "No meetings scheduled for " + selected_meeting_day + "."
-		empty_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		empty_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-		empty_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-		empty_label.add_theme_font_size_override("font_size", 17)
-		empty_label.add_theme_color_override("font_color", Color("#FFF7F0"))
-		empty_panel.add_child(empty_label)
-
-	var updated_label := Label.new()
-	updated_label.text = "Updated moments ago"
-	updated_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	updated_label.custom_minimum_size.y = 42
-	updated_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	updated_label.add_theme_font_size_override("font_size", 13)
-	updated_label.add_theme_color_override("font_color", Color("#BFAFB0"))
-	page_box.add_child(updated_label)
-
-func _load_event_schedule(
-	event_url: String,
-	target: Label
-) -> void:
-	if event_url == "" or not is_instance_valid(target):
-		return
-
-	if event_schedule_cache.has(event_url):
-		target.text = str(event_schedule_cache[event_url])
-		return
-
-	var schedule_request := HTTPRequest.new()
-	add_child(schedule_request)
-
-	schedule_request.request_completed.connect(
-		_on_event_schedule_request_completed.bind(
-			schedule_request,
-			target,
-			event_url
-		)
-	)
-
-	var request_error := schedule_request.request(event_url)
-
-	if request_error != OK:
-		schedule_request.queue_free()
-		target.text = "FOR EVENT TIME, CONTACT THE SPOT"
-
-
-func _on_event_schedule_request_completed(
-	_result: int,
-	response_code: int,
-	_headers: PackedStringArray,
-	body: PackedByteArray,
-	schedule_request: HTTPRequest,
-	target: Label,
-	event_url: String
-) -> void:
-	var display_schedule := "FOR EVENT TIME, CONTACT THE SPOT"
-
-	if response_code >= 200 and response_code < 300:
-		var page_html := body.get_string_from_utf8()
-		var schedule_regex := RegEx.new()
-
-		schedule_regex.compile(
-			"([A-Z][a-z]+ [0-9]{1,2}, [0-9]{4} [0-9]{1,2}:[0-9]{2} (am|pm))"
-		)
-
-		var schedule_match := schedule_regex.search(page_html)
-
-		if schedule_match != null:
-			display_schedule = schedule_match.get_string(1).to_upper()
-
-	event_schedule_cache[event_url] = display_schedule
-
-	if is_instance_valid(target):
-		target.text = display_schedule
-
-	if is_instance_valid(schedule_request):
-		schedule_request.queue_free()
-
-
-
-
-func show_events() -> void:
-	_clear("")
-	title_label.visible = false
-	_add_page_header(
-		"EVENTS",
-		"Good people. Good times. Real connection.",
-		"events",
-		"WHAT'S\nNEXT"
-	)
-
-	if events_data.is_empty():
-		if events_request.get_http_client_status() == HTTPClient.STATUS_DISCONNECTED:
-			events_request.request(EVENTS_URL)
-		return
-
-	var display_events: Array = events_data.duplicate(true)
-	var has_big_book_showdown := false
-
-	for existing_event in display_events:
-		var existing_title := str(
-			existing_event.get("title", {}).get("rendered", "")
-		)
-
-		if existing_title.to_lower().contains("big book showdown"):
-			has_big_book_showdown = true
-			break
-
-	if not has_big_book_showdown:
-		display_events.push_front({
-			"title": {
-				"rendered": "The Big Book Showdown"
-			},
-			"link": "https://www.facebook.com/thespotsoberlounge/",
-			"local_image": "res://assets/events/big_book_showdown.jpeg",
-			"summary": "September 26 • Big Book Trivia • Spades • Dominoes • Chess\nTeams of four • $20 entry per team • Fundraiser"
-		})
-
-	for event_item in display_events:
-		var _event_title: String = str(event_item.get("title", {}).get("rendered", "Untitled Event"))
-		var _event_link: String = str(event_item.get("link", ""))
-		var _event_local_image: String = str(
-			event_item.get("local_image", "")
-		)
-		var _event_summary: String = str(
-			event_item.get(
-				"summary",
-				"See dates, times, and full event details on The Spot website."
-			)
-		)
-		var _event_image_url: String = ""
-		var embedded_data = event_item.get("_embedded", {})
-
-		if embedded_data is Dictionary:
-			var featured_media = embedded_data.get(
-				"wp:featuredmedia",
-				[]
-			)
-
-			if featured_media is Array and not featured_media.is_empty():
-				var media_item = featured_media[0]
-
-				if media_item is Dictionary:
-					var media_details = media_item.get(
-						"media_details",
-						{}
-					)
-					var media_sizes = media_details.get("sizes", {})
-					var phone_size = media_sizes.get(
-						"et-pb-image--responsive--phone",
-						{}
-					)
-
-					_event_image_url = str(
-						phone_size.get(
-							"source_url",
-							media_item.get("source_url", "")
-						)
-					)
-		_event_title = _event_title.replace("&#8216;", "'").replace("&#8217;", "'").replace("&#8211;", "-").replace("&#8230;", "...").replace("&amp;", "&")
-		_section(
-			_event_title,
-			_event_summary,
-			"VIEW EVENT",
-			_event_link
-		)
-
-		var event_card := content.get_child(
-			content.get_child_count() - 1
-		) as PanelContainer
-
-		var event_style := StyleBoxFlat.new()
-		event_style.bg_color = Color("#4A0612")
-		event_style.border_color = Color("#FFE36E")
-		event_style.set_border_width_all(2)
-		event_style.border_width_left = 7
-		event_style.set_corner_radius_all(16)
-		event_style.shadow_color = Color(0, 0, 0, 0.72)
-		event_style.shadow_size = 11
-		event_style.shadow_offset = Vector2(0, 4)
-		event_style.content_margin_left = 18
-		event_style.content_margin_right = 16
-		event_style.content_margin_top = 15
-		event_style.content_margin_bottom = 17
-		event_card.add_theme_stylebox_override(
-			"panel",
-			event_style
-		)
-
-		var event_box := event_card.get_child(0) as VBoxContainer
-		var event_title := event_box.get_child(0) as Label
-		var event_line := event_box.get_child(1) as ColorRect
-		var event_body := event_box.get_child(2) as Label
-		var event_button := event_box.get_child(3) as Button
-
-		var event_eyebrow := Label.new()
-		event_eyebrow.text = "UPCOMING AT THE SPOT"
-		event_eyebrow.add_theme_font_size_override("font_size", 11)
-		event_eyebrow.add_theme_color_override(
-			"font_color",
-			Color("#E94B5F")
-		)
-		event_box.add_child(event_eyebrow)
-		event_box.move_child(event_eyebrow, 0)
-		if _event_local_image != "" or _event_image_url != "":
-			var flyer_frame := PanelContainer.new()
-			flyer_frame.custom_minimum_size.y = 430
-			flyer_frame.size_flags_horizontal = (
-				Control.SIZE_EXPAND_FILL
-			)
-			flyer_frame.mouse_filter = Control.MOUSE_FILTER_IGNORE
-			flyer_frame.clip_contents = true
-
-			var flyer_frame_style := StyleBoxFlat.new()
-			flyer_frame_style.bg_color = Color("#160207")
-			flyer_frame_style.border_color = Color("#B5273D")
-			flyer_frame_style.set_border_width_all(1)
-			flyer_frame_style.set_corner_radius_all(12)
-			flyer_frame_style.content_margin_left = 6
-			flyer_frame_style.content_margin_right = 6
-			flyer_frame_style.content_margin_top = 6
-			flyer_frame_style.content_margin_bottom = 6
-			flyer_frame.add_theme_stylebox_override(
-				"panel",
-				flyer_frame_style
-			)
-
-			event_box.add_child(flyer_frame)
-			event_box.move_child(flyer_frame, 1)
-
-			var event_flyer := TextureRect.new()
-			event_flyer.custom_minimum_size = Vector2(0, 418)
-			event_flyer.size_flags_horizontal = (
-				Control.SIZE_EXPAND_FILL
-			)
-			event_flyer.expand_mode = (
-				TextureRect.EXPAND_IGNORE_SIZE
-			)
-			event_flyer.stretch_mode = (
-				TextureRect.STRETCH_KEEP_ASPECT_COVERED
-			)
-			event_flyer.texture_filter = (
-				CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
-			)
-			event_flyer.mouse_filter = Control.MOUSE_FILTER_IGNORE
-			flyer_frame.add_child(event_flyer)
-
-			if _event_local_image != "":
-				event_flyer.texture = load(_event_local_image)
-			else:
-				_load_product_image(
-					_event_image_url,
-					event_flyer
-				)
-		# Website events receive a clear date-and-time strip.
-		# The manually added Big Book card remains untouched.
-		if _event_local_image == "":
-			var schedule_panel := PanelContainer.new()
-			schedule_panel.size_flags_horizontal = (
-				Control.SIZE_EXPAND_FILL
-			)
-			schedule_panel.mouse_filter = (
-				Control.MOUSE_FILTER_IGNORE
-			)
-
-			var schedule_style := StyleBoxFlat.new()
-			schedule_style.bg_color = Color("#240409")
-			schedule_style.border_color = Color("#FFE36E")
-			schedule_style.set_border_width_all(2)
-			schedule_style.set_corner_radius_all(10)
-			schedule_style.content_margin_left = 10
-			schedule_style.content_margin_right = 10
-			schedule_style.content_margin_top = 8
-			schedule_style.content_margin_bottom = 8
-			schedule_panel.add_theme_stylebox_override(
-				"panel",
-				schedule_style
-			)
-
-			event_box.add_child(schedule_panel)
-
-			var schedule_label := Label.new()
-			schedule_label.text = "LOADING EVENT DATE..."
-			schedule_label.horizontal_alignment = (
-				HORIZONTAL_ALIGNMENT_CENTER
-			)
-			schedule_label.autowrap_mode = (
-				TextServer.AUTOWRAP_WORD_SMART
-			)
-			schedule_label.add_theme_font_size_override(
-				"font_size",
-				14
-			)
-			schedule_label.add_theme_color_override(
-				"font_color",
-				Color("#FFE36E")
-			)
-			schedule_label.mouse_filter = (
-				Control.MOUSE_FILTER_IGNORE
-			)
-			schedule_panel.add_child(schedule_label)
-
-			if _event_image_url != "":
-				event_box.move_child(schedule_panel, 2)
-			else:
-				event_box.move_child(schedule_panel, 1)
-
-			_load_event_schedule(
-				_event_link,
-				schedule_label
-			)
-		event_title.add_theme_font_size_override("font_size", 23)
-		event_title.add_theme_color_override(
-			"font_color",
-			Color("#FFF0B5")
-		)
-		event_title.add_theme_constant_override("outline_size", 4)
-
-		event_line.color = Color("#E30620")
-		event_line.custom_minimum_size.y = 3
-
-		event_body.add_theme_font_size_override("font_size", 15)
-		event_body.add_theme_color_override(
-			"font_color",
-			Color("#FFF7F0")
-		)
-		event_body.add_theme_constant_override("line_spacing", 5)
-
-		event_button.custom_minimum_size.y = 54
-		event_button.add_theme_font_size_override("font_size", 16)
-		event_button.add_theme_color_override(
-			"font_color",
-			Color("#FFF0B5")
-		)
-
-		var event_button_style := StyleBoxFlat.new()
-		event_button_style.bg_color = Color("#E30620")
-		event_button_style.border_color = Color("#FFE36E")
-		event_button_style.set_border_width_all(2)
-		event_button_style.set_corner_radius_all(12)
-		event_button_style.shadow_color = Color(0, 0, 0, 0.50)
-		event_button_style.shadow_size = 6
-		event_button_style.shadow_offset = Vector2(0, 3)
-		event_button.add_theme_stylebox_override(
-			"normal",
-			event_button_style
-		)
-
-		var event_hover := event_button_style.duplicate() as StyleBoxFlat
-		event_hover.bg_color = Color("#FF1733")
-		event_button.add_theme_stylebox_override("hover", event_hover)
-		event_button.add_theme_stylebox_override("focus", event_hover)
-
-		var event_pressed := event_button_style.duplicate() as StyleBoxFlat
-		event_pressed.bg_color = Color("#9E071A")
-		event_button.add_theme_stylebox_override(
-			"pressed",
-			event_pressed
-		)
-		
 func show_vip() -> void:
 	_clear("VIP MEMBERSHIP")
 	title_label.visible = false
@@ -3183,332 +1776,95 @@ func show_vip() -> void:
 
 func show_more() -> void:
 	_clear("More")
-	title_label.visible = false
-	main_scroll.scroll_vertical = 0
-	_add_page_header(
-		"MORE",
-		"Explore everything The Spot offers.",
-		"more",
-		"EXPLORE"
-	)
+	_add_page_header("More", "Explore The Spot.", "more", "")
+	var community := _more_group("COMMUNITY")
+	community.add_child(_more_action_button("★", "About the Founders", "Meet the people behind The Spot.", show_founders))
+	community.add_child(_more_action_button("V", "VIP Membership", "Member perks, event access, and more.", show_vip))
+	community.add_child(_more_action_button("▶", "On the Spot Podcast", "Conversations from the community.", _open_more_link.bind("https://www.youtube.com/@thespotsoberlounge1079")))
+	var visit := _more_group("VISIT & CONTACT")
+	visit.add_child(_more_action_button("⌖", "Contact & Location", "Get in touch and find us.", _show_contact_location))
+	visit.add_child(_more_action_button("⌂", "Visit Our Website", "Explore the complete Spot website.", _open_more_link.bind("https://thespotlounge.com/")))
+	var settings := _more_group("APP SETTINGS")
 	_add_background_music_control()
-	# Branded introduction card.
-	_section(
-		"MORE THAN A MEETING",
-		"A place for fellowship, connection, events, entertainment, and life in recovery."
-	)
+	var music_control := content.get_child(content.get_child_count() - 1)
+	music_control.reparent(settings)
+	settings.add_child(_more_action_button("i", "Privacy Policy", "", _open_more_link.bind("https://isaacweigner51-arch.github.io/the-spot-sober-lounge-app/docs/index.html")))
+	settings.add_child(_more_action_button("↻", "Check for Updates", "", _check_for_app_update.bind(true)))
+	var version := ANDROID_VERSION_NAME if OS.get_name() != "iOS" else IOS_VERSION_NAME
+	content.add_child(_ui_label("The Spot Sober Lounge · " + version, 12, MUTED))
 
-	var intro_card := content.get_child(
-		content.get_child_count() - 1
-	) as PanelContainer
+func _more_group(group_title: String) -> VBoxContainer:
+	var panel := PanelContainer.new()
+	panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	panel.add_theme_stylebox_override("panel", _ui_style(Color("#24070D"), 12, 1, 10))
+	content.add_child(panel)
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 8)
+	panel.add_child(box)
+	box.add_child(_ui_label(group_title, 14, GOLD))
+	var divider := ColorRect.new()
+	divider.custom_minimum_size.y = 1
+	divider.color = Color("#67303D")
+	divider.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	box.add_child(divider)
+	return box
 
-	var intro_style := StyleBoxFlat.new()
-	intro_style.bg_color = Color("#4A0612")
-	intro_style.border_color = Color("#FFE36E")
-	intro_style.set_border_width_all(2)
-	intro_style.border_width_left = 7
-	intro_style.set_corner_radius_all(16)
-	intro_style.shadow_color = Color(0, 0, 0, 0.72)
-	intro_style.shadow_size = 11
-	intro_style.shadow_offset = Vector2(0, 4)
-	intro_style.content_margin_left = 18
-	intro_style.content_margin_right = 16
-	intro_style.content_margin_top = 15
-	intro_style.content_margin_bottom = 17
-	intro_card.add_theme_stylebox_override("panel", intro_style)
-
-	var intro_box := intro_card.get_child(0) as VBoxContainer
-	var intro_title := intro_box.get_child(0) as Label
-	var intro_line := intro_box.get_child(1) as ColorRect
-	var intro_body := intro_box.get_child(2) as Label
-
-	var intro_eyebrow := Label.new()
-	intro_eyebrow.text = "WELCOME TO THE SPOT"
-	intro_eyebrow.add_theme_font_size_override("font_size", 11)
-	intro_eyebrow.add_theme_color_override("font_color", Color("#E94B5F"))
-	intro_box.add_child(intro_eyebrow)
-	intro_box.move_child(intro_eyebrow, 0)
-
-	intro_title.add_theme_font_size_override("font_size", 24)
-	intro_title.add_theme_color_override("font_color", Color("#FFF0B5"))
-	intro_line.color = Color("#E30620")
-	intro_line.custom_minimum_size.y = 3
-	intro_body.add_theme_font_size_override("font_size", 16)
-	intro_body.add_theme_color_override("font_color", Color("#FFF7F0"))
-	intro_body.add_theme_constant_override("line_spacing", 5)
-
-	# Explore menu container.
-	var menu_panel := PanelContainer.new()
-	menu_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	menu_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	menu_panel.modulate.a = 0.0
-	menu_panel.scale = Vector2(0.98, 0.98)
-
-	var menu_style := StyleBoxFlat.new()
-	menu_style.bg_color = Color("#31060D")
-	menu_style.border_color = Color("#8C6A2F")
-	menu_style.set_border_width_all(1)
-	menu_style.set_corner_radius_all(16)
-	menu_style.shadow_color = Color(0, 0, 0, 0.60)
-	menu_style.shadow_size = 9
-	menu_style.shadow_offset = Vector2(0, 3)
-	menu_style.content_margin_left = 12
-	menu_style.content_margin_right = 12
-	menu_style.content_margin_top = 15
-	menu_style.content_margin_bottom = 15
-	menu_panel.add_theme_stylebox_override("panel", menu_style)
-	content.add_child(menu_panel)
-	_animate_section(menu_panel)
-
-	var menu_box := VBoxContainer.new()
-	menu_box.add_theme_constant_override("separation", 10)
-	menu_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	menu_panel.add_child(menu_box)
-
-	var menu_eyebrow := Label.new()
-	menu_eyebrow.text = "QUICK LINKS"
-	menu_eyebrow.add_theme_font_size_override("font_size", 11)
-	menu_eyebrow.add_theme_color_override("font_color", Color("#E94B5F"))
-	menu_eyebrow.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	menu_box.add_child(menu_eyebrow)
-
-	var menu_title := Label.new()
-	menu_title.text = "EXPLORE THE SPOT"
-	menu_title.add_theme_font_size_override("font_size", 23)
-	menu_title.add_theme_color_override("font_color", Color("#FFF0B5"))
-	menu_title.add_theme_color_override("font_outline_color", Color("#3A080E"))
-	menu_title.add_theme_constant_override("outline_size", 3)
-	menu_title.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	menu_box.add_child(menu_title)
-
-	var menu_line := ColorRect.new()
-	menu_line.color = Color("#FFE36E")
-	menu_line.custom_minimum_size = Vector2(0, 2)
-	menu_line.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	menu_box.add_child(menu_line)
-
-	menu_box.add_child(
-		_more_action_button(
-			"★",
-			"ABOUT THE FOUNDERS",
-			"Meet the people behind The Spot.",
-			show_founders,
-			true
-		)
-	)
-
-	menu_box.add_child(
-		_more_action_button(
-			"V",
-			"VIP MEMBERSHIP",
-			"Member perks, event access, and more.",
-			show_vip
-		)
-	)
-
-	menu_box.add_child(
-		_more_action_button(
-			"▶",
-			"ON THE SPOT PODCAST",
-			"Watch conversations from the community.",
-			_open_more_link.bind(
-				"https://www.youtube.com/@thespotsoberlounge1079"
-			)
-		)
-	)
-
-	menu_box.add_child(
-		_more_action_button(
-			"⌂",
-			"VISIT OUR WEBSITE",
-			"Explore the complete Spot website.",
-			_open_more_link.bind("https://thespotlounge.com/")
-		)
-	)
-
-	menu_box.add_child(
-		_more_action_button(
-			"@",
-			"CONTACT & SUPPORT",
-			"Email or call The Spot team.",
-			_open_more_link.bind("mailto:thespotphoenix@gmail.com")
-		)
-	)
-
-	if OS.get_name() == "Android" or OS.get_name() == "iOS" or OS.has_feature("editor"):
-		menu_box.add_child(
-			_more_action_button(
-				"↻",
-				"CHECK FOR UPDATES",
-				"See whether a newer version is available.",
-				_check_for_app_update.bind(true)
-			)
-		)
-
-	menu_box.add_child(
-		_more_action_button(
-			"i",
-			"PRIVACY POLICY",
-			"Review privacy and app information.",
-			_open_more_link.bind(
-				"https://isaacweigner51-arch.github.io/the-spot-sober-lounge-app/docs/index.html"
-			)
-		)
-	)
-
-	var contact_panel := PanelContainer.new()
-	contact_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	var contact_style := StyleBoxFlat.new()
-	contact_style.bg_color = Color("#4A101A")
-	contact_style.border_color = Color("#8C6A2F")
-	contact_style.set_border_width_all(1)
-	contact_style.set_corner_radius_all(12)
-	contact_style.content_margin_left = 12
-	contact_style.content_margin_right = 12
-	contact_style.content_margin_top = 10
-	contact_style.content_margin_bottom = 10
-	contact_panel.add_theme_stylebox_override("panel", contact_style)
-	menu_box.add_child(contact_panel)
-
-	var contact_info := Label.new()
-	contact_info.text = "thespotphoenix@gmail.com  •  480-249-0492"
-	contact_info.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	contact_info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	contact_info.add_theme_font_size_override("font_size", 13)
-	contact_info.add_theme_color_override("font_color", Color("#D9C9C1"))
-	contact_info.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	contact_panel.add_child(contact_info)
-
-	var version_label := Label.new()
-	var displayed_version := "7.0.0" if OS.get_name() == "Android" else "1.1"
-	version_label.text = "THE SPOT SOBER LOUNGE • VERSION " + displayed_version
-	version_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	version_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	version_label.add_theme_font_size_override("font_size", 11)
-	version_label.add_theme_color_override(
-		"font_color",
-		Color(0.83, 0.69, 0.22, 0.72)
-	)
-	version_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	menu_box.add_child(version_label)
-
-	var bottom_space := Control.new()
-	bottom_space.custom_minimum_size.y = 90
-	bottom_space.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	content.add_child(bottom_space)
-
-
-func _more_action_button(
-	icon_text: String,
-	button_title: String,
-	description: String,
-	action: Callable,
-	featured := false
-) -> Button:
+func _more_action_button(icon_text: String, button_title: String, description: String, action: Callable, _featured: bool = false) -> Button:
 	var button := Button.new()
 	button.text = ""
-	button.custom_minimum_size = Vector2(0, 82)
+	button.custom_minimum_size.y = 74 if not description.is_empty() else 52
 	button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	button.mouse_filter = Control.MOUSE_FILTER_PASS
-	button.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
-	button.clip_contents = true
-
-	var normal_style := StyleBoxFlat.new()
-	normal_style.bg_color = Color("#A9152D") if featured else Color("#4A161B")
-	normal_style.border_color = Color("#FFE36E") if featured else Color("#8C6A2F")
-	normal_style.set_border_width_all(2 if featured else 1)
-	normal_style.set_corner_radius_all(12)
-	normal_style.shadow_color = Color(0, 0, 0, 0.45)
-	normal_style.shadow_size = 6
-	normal_style.shadow_offset = Vector2(0, 2)
-
-	var hover_style := normal_style.duplicate() as StyleBoxFlat
-	hover_style.bg_color = Color("#D21F3B") if featured else Color("#721E27")
-	hover_style.border_color = Color("#FFF09A")
-
-	var pressed_style := normal_style.duplicate() as StyleBoxFlat
-	pressed_style.bg_color = Color("#8F1023")
-	pressed_style.shadow_size = 2
-
-	button.add_theme_stylebox_override("normal", normal_style)
-	button.add_theme_stylebox_override("hover", hover_style)
-	button.add_theme_stylebox_override("pressed", pressed_style)
-	button.add_theme_stylebox_override("focus", hover_style)
-
+	button.mouse_force_pass_scroll_events = true
+	button.tooltip_text = button_title
+	button.add_theme_stylebox_override("normal", _ui_style(CARD, 11, 1))
+	button.add_theme_stylebox_override("hover", _ui_style(Color("#741326"), 11, 1))
+	button.add_theme_stylebox_override("pressed", _ui_style(Color("#5B0715"), 11, 1))
 	var row := HBoxContainer.new()
 	row.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	row.offset_left = 12
-	row.offset_right = -12
+	row.offset_left = 14
+	row.offset_right = -14
 	row.offset_top = 8
 	row.offset_bottom = -8
-	row.add_theme_constant_override("separation", 12)
 	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row.add_theme_constant_override("separation", 12)
 	button.add_child(row)
-
-	var icon_badge := PanelContainer.new()
-	icon_badge.custom_minimum_size = Vector2(48, 48)
-	icon_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
-
-	var icon_style := StyleBoxFlat.new()
-	icon_style.bg_color = Color("#E30620") if featured else Color("#6A1420")
-	icon_style.border_color = Color("#FFE36E")
-	icon_style.set_border_width_all(2)
-	icon_style.set_corner_radius_all(24)
-	icon_badge.add_theme_stylebox_override("panel", icon_style)
-	row.add_child(icon_badge)
-
-	var icon_label := Label.new()
-	icon_label.text = icon_text
-	icon_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	icon_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	icon_label.add_theme_font_size_override("font_size", 20)
-	icon_label.add_theme_color_override("font_color", Color("#FFF0B5"))
-	icon_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	icon_badge.add_child(icon_label)
-
-	var text_stack := VBoxContainer.new()
-	text_stack.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	text_stack.alignment = BoxContainer.ALIGNMENT_CENTER
-	text_stack.add_theme_constant_override("separation", 2)
-	text_stack.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	row.add_child(text_stack)
-
-	var title_label_text := Label.new()
-	title_label_text.text = button_title
-	title_label_text.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	title_label_text.custom_minimum_size.x = 0
-	title_label_text.add_theme_font_size_override("font_size", 15)
-	title_label_text.add_theme_color_override("font_color", Color("#FFE9A0"))
-	title_label_text.add_theme_color_override("font_outline_color", Color("#3A080E"))
-	title_label_text.add_theme_constant_override("outline_size", 2)
-	title_label_text.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	text_stack.add_child(title_label_text)
-
-	var description_label := Label.new()
-	description_label.text = description
-	description_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	description_label.custom_minimum_size.x = 0
-	description_label.add_theme_font_size_override("font_size", 12)
-	description_label.add_theme_color_override("font_color", Color("#D9C9C1"))
-	description_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	text_stack.add_child(description_label)
-
-	var chevron := Label.new()
-	chevron.text = "›"
-	chevron.custom_minimum_size.x = 20
-	chevron.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	chevron.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	chevron.add_theme_font_size_override("font_size", 28)
-	chevron.add_theme_color_override("font_color", Color("#FFE36E"))
-	chevron.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	row.add_child(chevron)
-
-	button.button_down.connect(_animate_more_button.bind(button, true))
-	button.button_up.connect(_animate_more_button.bind(button, false))
+	var icon := _ui_label("" if icon_text == "▶" else icon_text, 24, GOLD)
+	if icon_text == "▶":
+		# Draw the podcast play icon without relying on a font glyph.
+		icon.draw.connect(func():
+			var center := icon.size * 0.5
+			icon.draw_colored_polygon(PackedVector2Array([
+				center + Vector2(-7, -10),
+				center + Vector2(10, 0),
+				center + Vector2(-7, 10)
+			]), GOLD)
+		)
+		icon.resized.connect(icon.queue_redraw)
+	icon.custom_minimum_size.x = 28
+	icon.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	icon.autowrap_mode = TextServer.AUTOWRAP_OFF
+	icon.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	icon.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	row.add_child(icon)
+	var box := VBoxContainer.new()
+	box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	box.alignment = BoxContainer.ALIGNMENT_CENTER
+	box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row.add_child(box)
+	box.add_child(_ui_label(button_title, 16, TEXT))
+	if not description.is_empty():
+		box.add_child(_ui_label(description, 12, MUTED))
+	var arrow := _ui_label("›", 24, GOLD)
+	arrow.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	arrow.custom_minimum_size.x = 16
+	arrow.autowrap_mode = TextServer.AUTOWRAP_OFF
+	arrow.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	row.add_child(arrow)
+	row.minimum_size_changed.connect(func():
+		button.custom_minimum_size.y = maxf(74 if not description.is_empty() else 52, row.get_combined_minimum_size().y + 16)
+	)
 	button.pressed.connect(action)
-
 	return button
-
 
 func _animate_more_button(
 	button: Button,
@@ -3543,238 +1899,82 @@ func show_founders() -> void:
 	_clear("ABOUT THE FOUNDERS")
 	title_label.visible = false
 	main_scroll.scroll_vertical = 0
+	_add_page_header("About the Founders", "The people and purpose behind The Spot.", "meetings", "")
 
-	_add_page_header(
-		"ABOUT THE FOUNDERS",
-		"The people and purpose behind The Spot.",
-		"meetings",
-		"OUR\nSTORY"
-	)
+	# One portrait and identity card gives the founders a clear focal point.
+	var identity := _founders_story_panel(true)
+	var portrait := TextureRect.new()
+	portrait.texture = load("res://assets/thespotfounderscorrected.png")
+	portrait.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	portrait.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	portrait.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	portrait.custom_minimum_size.y = 300
+	portrait.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
+	portrait.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	portrait.resized.connect(_fit_event_poster.bind(portrait))
+	identity.add_child(portrait)
+	_fit_event_poster.call_deferred(portrait)
 
-	# Framed founders photograph.
-	var founders_frame := PanelContainer.new()
-	founders_frame.custom_minimum_size.y = 410
-	founders_frame.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	founders_frame.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	founders_frame.modulate.a = 0.0
-	founders_frame.scale = Vector2(0.98, 0.98)
+	var badge := _ui_label("FOUNDERS OF THE SPOT", 11, GOLD)
+	badge.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	identity.add_child(badge)
+	var names := _ui_label("Bryan Moore & Stefan Tyler", 25, TEXT)
+	names.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	identity.add_child(names)
+	var purpose := _ui_label("Built around fellowship, connection, and the belief that recovery can feel like life again.", 14, MUTED)
+	purpose.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	purpose.add_theme_constant_override("line_spacing", 3)
+	identity.add_child(purpose)
 
-	var frame_style := StyleBoxFlat.new()
-	frame_style.bg_color = Color("#180207")
-	frame_style.border_color = Color("#FFE36E")
-	frame_style.set_border_width_all(3)
-	frame_style.set_corner_radius_all(16)
-	frame_style.shadow_color = Color(0, 0, 0, 0.75)
-	frame_style.shadow_size = 12
-	frame_style.shadow_offset = Vector2(0, 5)
-	frame_style.content_margin_left = 8
-	frame_style.content_margin_right = 8
-	frame_style.content_margin_top = 8
-	frame_style.content_margin_bottom = 8
-	founders_frame.add_theme_stylebox_override("panel", frame_style)
-	content.add_child(founders_frame)
+	var story := _founders_story_panel()
+	story.add_child(_ui_label("OUR PURPOSE", 11, GOLD))
+	story.add_child(_ui_label("Why The Spot Exists", 22, TEXT))
+	var divider := ColorRect.new()
+	divider.color = Color("#67303D")
+	divider.custom_minimum_size.y = 1
+	divider.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	story.add_child(divider)
+	var story_text := _ui_label("Recovery should be about more than simply staying sober. The Spot was created to give people a place to belong—somewhere to attend meetings, work steps, build friendships, laugh, have fun, and experience life in recovery together.", 15, TEXT)
+	story_text.add_theme_constant_override("line_spacing", 4)
+	story.add_child(story_text)
 
-	var founders_image := TextureRect.new()
-	founders_image.texture = load(
-		"res://assets/thespotfounderscorrected.png"
-	)
-	founders_image.custom_minimum_size = Vector2(0, 394)
-	founders_image.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-	founders_image.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
-	founders_image.texture_filter = (
-		CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
-	)
-	founders_image.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	founders_frame.add_child(founders_image)
+	var belonging := _founders_story_panel()
+	belonging.add_child(_ui_label("OUR COMMUNITY", 11, GOLD))
+	belonging.add_child(_ui_label("A Place to Belong", 22, TEXT))
+	var welcome := _ui_label("Whether someone has one day sober or many years, the goal is the same: walk in, feel welcome, and know you have a place here.", 15, TEXT)
+	welcome.add_theme_constant_override("line_spacing", 4)
+	belonging.add_child(welcome)
 
-	_animate_section(founders_frame)
-
-	# Founder names and identity card.
-	var names_panel := PanelContainer.new()
-	names_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	names_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	names_panel.modulate.a = 0.0
-	names_panel.scale = Vector2(0.98, 0.98)
-
-	var names_style := StyleBoxFlat.new()
-	names_style.bg_color = Color("#650818")
-	names_style.border_color = Color("#FFE36E")
-	names_style.set_border_width_all(2)
-	names_style.border_width_left = 6
-	names_style.set_corner_radius_all(15)
-	names_style.shadow_color = Color(0, 0, 0, 0.68)
-	names_style.shadow_size = 9
-	names_style.shadow_offset = Vector2(0, 4)
-	names_style.content_margin_left = 18
-	names_style.content_margin_right = 18
-	names_style.content_margin_top = 16
-	names_style.content_margin_bottom = 16
-	names_panel.add_theme_stylebox_override("panel", names_style)
-	content.add_child(names_panel)
-
-	var names_stack := VBoxContainer.new()
-	names_stack.add_theme_constant_override("separation", 5)
-	names_stack.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	names_panel.add_child(names_stack)
-
-	var founders_badge := Label.new()
-	founders_badge.text = "FOUNDERS OF THE SPOT"
-	founders_badge.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	founders_badge.add_theme_font_size_override("font_size", 12)
-	founders_badge.add_theme_color_override(
-		"font_color",
-		Color("#FFE36E")
-	)
-	founders_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	names_stack.add_child(founders_badge)
-
-	var founders_names := Label.new()
-	founders_names.text = "BRYAN MOORE & STEFAN TYLER"
-	founders_names.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	founders_names.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	founders_names.add_theme_font_size_override("font_size", 23)
-	founders_names.add_theme_color_override(
-		"font_color",
-		Color("#FFF0B5")
-	)
-	founders_names.add_theme_color_override(
-		"font_outline_color",
-		Color("#3A080E")
-	)
-	founders_names.add_theme_constant_override("outline_size", 3)
-	founders_names.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	names_stack.add_child(founders_names)
-
-	var founders_subtitle := Label.new()
-	founders_subtitle.text = "Built around fellowship, connection, and the belief that recovery can feel like life again."
-	founders_subtitle.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	founders_subtitle.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	founders_subtitle.add_theme_font_size_override("font_size", 15)
-	founders_subtitle.add_theme_color_override(
-		"font_color",
-		Color("#F5E9E1")
-	)
-	founders_subtitle.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	names_stack.add_child(founders_subtitle)
-
-	_animate_section(names_panel)
-
-	# The story card.
-	var story_panel := PanelContainer.new()
-	story_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	story_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	story_panel.modulate.a = 0.0
-	story_panel.scale = Vector2(0.98, 0.98)
-
-	var story_style := StyleBoxFlat.new()
-	story_style.bg_color = Color("#21050A")
-	story_style.border_color = Color("#B5273D")
-	story_style.set_border_width_all(2)
-	story_style.set_corner_radius_all(15)
-	story_style.shadow_color = Color(0, 0, 0, 0.65)
-	story_style.shadow_size = 8
-	story_style.shadow_offset = Vector2(0, 3)
-	story_style.content_margin_left = 18
-	story_style.content_margin_right = 18
-	story_style.content_margin_top = 17
-	story_style.content_margin_bottom = 17
-	story_panel.add_theme_stylebox_override("panel", story_style)
-	content.add_child(story_panel)
-
-	var story_stack := VBoxContainer.new()
-	story_stack.add_theme_constant_override("separation", 10)
-	story_stack.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	story_panel.add_child(story_stack)
-
-	var story_heading := Label.new()
-	story_heading.text = "WHY THE SPOT EXISTS"
-	story_heading.add_theme_font_size_override("font_size", 21)
-	story_heading.add_theme_color_override(
-		"font_color",
-		Color("#FFE36E")
-	)
-	story_heading.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	story_stack.add_child(story_heading)
-
-	var story_divider := HSeparator.new()
-	story_divider.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	story_divider.add_theme_color_override(
-		"separator",
-		Color("#E30620")
-	)
-	story_stack.add_child(story_divider)
-
-	var story_text := Label.new()
-	story_text.text = "Recovery should be about more than simply staying sober. The Spot was created to give people a place to belong—somewhere to attend meetings, work steps, build friendships, laugh, have fun, and experience life in recovery together."
-	story_text.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	story_text.add_theme_font_size_override("font_size", 15)
-	story_text.add_theme_color_override(
-		"font_color",
-		Color("#F5E9E1")
-	)
-	story_text.add_theme_constant_override("line_spacing", 5)
-	story_text.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	story_stack.add_child(story_text)
-
-	var welcome_text := Label.new()
-	welcome_text.text = "Whether someone has one day sober or many years, the goal is the same: walk in, feel welcome, and know you have a place here."
-	welcome_text.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	welcome_text.add_theme_font_size_override("font_size", 15)
-	welcome_text.add_theme_color_override(
-		"font_color",
-		Color("#FFF0B5")
-	)
-	welcome_text.add_theme_constant_override("line_spacing", 5)
-	welcome_text.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	story_stack.add_child(welcome_text)
-
-	_animate_section(story_panel)
-
-	# Closing statement.
-	var quote_panel := PanelContainer.new()
-	quote_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	quote_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	quote_panel.modulate.a = 0.0
-	quote_panel.scale = Vector2(0.98, 0.98)
-
-	var quote_style := StyleBoxFlat.new()
-	quote_style.bg_color = Color("#8A0B1D")
-	quote_style.border_color = Color("#FFE36E")
-	quote_style.set_border_width_all(2)
-	quote_style.set_corner_radius_all(15)
-	quote_style.shadow_color = Color(0.90, 0.02, 0.12, 0.45)
-	quote_style.shadow_size = 10
-	quote_style.shadow_offset = Vector2(0, 3)
-	quote_style.content_margin_left = 18
-	quote_style.content_margin_right = 18
-	quote_style.content_margin_top = 18
-	quote_style.content_margin_bottom = 18
-	quote_panel.add_theme_stylebox_override("panel", quote_style)
-	content.add_child(quote_panel)
-
-	var quote_label := Label.new()
-	quote_label.text = "“WALK IN. FEEL WELCOME.\nKNOW YOU HAVE A PLACE HERE.”"
-	quote_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	quote_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	quote_label.add_theme_font_size_override("font_size", 19)
-	quote_label.add_theme_color_override(
-		"font_color",
-		Color("#FFF0B5")
-	)
-	quote_label.add_theme_color_override(
-		"font_outline_color",
-		Color("#3A080E")
-	)
-	quote_label.add_theme_constant_override("outline_size", 3)
-	quote_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	quote_panel.add_child(quote_label)
-
-	_animate_section(quote_panel)
-
+	var closing := _founders_story_panel(true)
+	var statement := _ui_label("Walk in. Feel welcome.\nKnow you have a place here.", 20, TEXT)
+	statement.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	statement.add_theme_constant_override("line_spacing", 3)
+	closing.add_child(statement)
+	content.add_child(_ui_action("Back to More   ›", show_more))
 	var bottom_space := Control.new()
-	bottom_space.custom_minimum_size.y = 90
+	bottom_space.custom_minimum_size.y = 22
 	bottom_space.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	content.add_child(bottom_space)
+
+
+func _founders_story_panel(accent: bool = false) -> VBoxContainer:
+	var panel := PanelContainer.new()
+	panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var style := _ui_style(CARD, 16, 1, 16)
+	if accent:
+		style.border_color = Color("#A8783F")
+	style.shadow_color = Color(0, 0, 0, 0.3)
+	style.shadow_size = 3
+	style.shadow_offset = Vector2(0, 3)
+	panel.add_theme_stylebox_override("panel", style)
+	content.add_child(panel)
+	var stack := VBoxContainer.new()
+	stack.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	stack.add_theme_constant_override("separation", 10)
+	stack.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	panel.add_child(stack)
+	return stack
 
 func _on_main_scroll_gui_input(event: InputEvent) -> void:
 	if event is InputEventScreenDrag:
@@ -3798,212 +1998,376 @@ func show_shop() -> void:
 	title_label.visible = false
 	main_scroll.scroll_vertical = 0
 	_add_page_header(
-		"SHOP",
+		"SHOP THE SPOT",
 		"Wear the message. Support the mission.",
 		"shop",
 		"SHOP\nNOW"
 	)
+	content.add_child(_ui_label("Official Spot gear, recovery literature, and more.", 13, MUTED))
 
 	if shop_products.is_empty():
+		if not shop_load_error.is_empty():
+			_add_shop_status_card(
+				"The shop could not load right now.",
+				shop_load_error,
+				true
+			)
+			return
 		if shop_request.get_http_client_status() == HTTPClient.STATUS_DISCONNECTED:
 			shop_request.request(SHOP_API_URL)
-
-		var loading_panel := PanelContainer.new()
-		loading_panel.custom_minimum_size.y = 96
-		loading_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-
-		var loading_style := StyleBoxFlat.new()
-		loading_style.bg_color = Color("#4A0612")
-		loading_style.border_color = Color("#FFE36E")
-		loading_style.set_border_width_all(2)
-		loading_style.set_corner_radius_all(14)
-		loading_panel.add_theme_stylebox_override("panel", loading_style)
-		content.add_child(loading_panel)
-
-		var loading_label := Label.new()
-		loading_label.text = "Loading The Spot Shop..."
-		loading_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		loading_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-		loading_label.add_theme_font_size_override("font_size", 17)
-		loading_label.add_theme_color_override("font_color", Color("#FFF0B5"))
-		loading_panel.add_child(loading_label)
+		_add_shop_status_card(
+			"Loading The Spot Shop…",
+			"The latest products and prices will appear here.",
+			false
+		)
 		return
 
+	var category_options := _get_shop_categories()
+	if not category_options.has(shop_active_category):
+		shop_active_category = "All"
+	_add_shop_category_filters(category_options)
+
+	var visible_products: Array[Dictionary] = []
 	for product in shop_products:
-		var product_name := str(product.get("name", "Unnamed Product"))
-		product_name = product_name.replace("&#8217;", "'")
-		product_name = product_name.replace("&#8211;", "-")
-		product_name = product_name.replace("&#8230;", "...")
-		product_name = product_name.replace("&amp;", "&")
+		if not product is Dictionary:
+			continue
+		if shop_active_category == "All" or _shop_category_for_product(product) == shop_active_category:
+			visible_products.append(product)
 
-		var product_url := str(product.get("permalink", ""))
-		var product_images = product.get("images", [])
-		var image_url := ""
+	if visible_products.is_empty():
+		_add_shop_status_card(
+			"No items in this collection yet.",
+			"Choose another collection or open the full Spot Shop.",
+			false
+		)
+		content.add_child(_ui_action("OPEN THE FULL SHOP   ›", _open_more_link.bind("https://thespotlounge.com/shop/")))
+		return
 
-		if product_images.size() > 0:
-			image_url = str(
-				product_images[0].get(
-					"thumbnail",
-					product_images[0].get("src", "")
-				)
-			)
+	shop_product_page = clampi(shop_product_page, 0, (visible_products.size() - 1) / SHOP_PAGE_SIZE)
+	var first_product := shop_product_page * SHOP_PAGE_SIZE
+	var last_product := mini(first_product + SHOP_PAGE_SIZE, visible_products.size())
+	content.add_child(_shop_section_heading("THE SPOT COLLECTION", "%d–%d of %d" % [first_product + 1, last_product, visible_products.size()]))
+	for index in range(first_product, last_product):
+		_add_shop_product_card(visible_products[index])
+	if shop_product_page > 0:
+		content.add_child(_ui_action("‹   PREVIOUS PRODUCTS", _change_shop_page.bind(-1)))
+	if last_product < visible_products.size():
+		content.add_child(_ui_action("NEXT PRODUCTS   ›", _change_shop_page.bind(1)))
 
-		var prices = product.get("prices", {})
-		var price_raw := str(prices.get("price", "0"))
-		var minor_unit := int(prices.get("currency_minor_unit", 2))
-		var price_value := float(price_raw) / pow(10.0, minor_unit)
-		var price_text := "$%.2f" % price_value
+	var support_card := PanelContainer.new()
+	support_card.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var support_style := StyleBoxFlat.new()
+	support_style.bg_color = Color("#3B1019")
+	support_style.border_color = Color("#A8783F")
+	support_style.set_border_width_all(1)
+	support_style.set_corner_radius_all(14)
+	support_style.content_margin_left = 14
+	support_style.content_margin_right = 14
+	support_style.content_margin_top = 12
+	support_style.content_margin_bottom = 12
+	support_card.add_theme_stylebox_override("panel", support_style)
+	content.add_child(support_card)
+	var support_row := HBoxContainer.new()
+	support_row.add_theme_constant_override("separation", 12)
+	support_card.add_child(support_row)
+	var support_mark := _ui_label("✦", 22, GOLD)
+	support_mark.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	support_mark.custom_minimum_size.x = 24
+	support_mark.autowrap_mode = TextServer.AUTOWRAP_OFF
+	support_row.add_child(support_mark)
+	var support_copy := VBoxContainer.new()
+	support_copy.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	support_copy.add_theme_constant_override("separation", 3)
+	support_row.add_child(support_copy)
+	support_copy.add_child(_ui_label("WEAR IT. SHARE THE MESSAGE.", 12, TEXT))
+	support_copy.add_child(_ui_label("Your purchase supports The Spot community.", 11, MUTED))
 
-		var product_card := PanelContainer.new()
-		product_card.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		product_card.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		product_card.modulate.a = 0.0
-		product_card.scale = Vector2(0.98, 0.98)
-
-		var card_style := StyleBoxFlat.new()
-		card_style.bg_color = Color("#4A0612")
-		card_style.border_color = Color("#FFE36E")
-		card_style.set_border_width_all(2)
-		card_style.set_corner_radius_all(16)
-		card_style.shadow_color = Color(0, 0, 0, 0.72)
-		card_style.shadow_size = 11
-		card_style.shadow_offset = Vector2(0, 4)
-		card_style.content_margin_left = 0
-		card_style.content_margin_right = 0
-		card_style.content_margin_top = 0
-		card_style.content_margin_bottom = 0
-		product_card.add_theme_stylebox_override("panel", card_style)
-		content.add_child(product_card)
-		_animate_section(product_card)
-
-		var product_box := VBoxContainer.new()
-		product_box.add_theme_constant_override("separation", 0)
-		product_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		product_card.add_child(product_box)
-
-		var image_frame := PanelContainer.new()
-		image_frame.custom_minimum_size.y = 210
-		image_frame.mouse_filter = Control.MOUSE_FILTER_IGNORE
-
-		var image_frame_style := StyleBoxFlat.new()
-		image_frame_style.bg_color = Color("#180207")
-		image_frame_style.border_color = Color("#E30620")
-		image_frame_style.border_width_bottom = 3
-		image_frame_style.corner_radius_top_left = 14
-		image_frame_style.corner_radius_top_right = 14
-		image_frame_style.content_margin_left = 8
-		image_frame_style.content_margin_right = 8
-		image_frame_style.content_margin_top = 8
-		image_frame_style.content_margin_bottom = 8
-		image_frame.add_theme_stylebox_override("panel", image_frame_style)
-		product_box.add_child(image_frame)
-
-		var product_image := TextureRect.new()
-		product_image.custom_minimum_size = Vector2(0, 194)
-		product_image.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-		product_image.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
-		product_image.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
-		product_image.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		image_frame.add_child(product_image)
-
-		if image_url != "":
-			_load_product_image(image_url, product_image)
-
-		var info_margin := MarginContainer.new()
-		info_margin.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		info_margin.add_theme_constant_override("margin_left", 16)
-		info_margin.add_theme_constant_override("margin_right", 16)
-		info_margin.add_theme_constant_override("margin_top", 14)
-		info_margin.add_theme_constant_override("margin_bottom", 16)
-		product_box.add_child(info_margin)
-
-		var info_box := VBoxContainer.new()
-		info_box.add_theme_constant_override("separation", 10)
-		info_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		info_margin.add_child(info_box)
-
-		var product_eyebrow := Label.new()
-		product_eyebrow.text = "THE SPOT SHOP"
-		product_eyebrow.add_theme_font_size_override("font_size", 11)
-		product_eyebrow.add_theme_color_override("font_color", Color("#E94B5F"))
-		product_eyebrow.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		info_box.add_child(product_eyebrow)
-
-		var product_title := Label.new()
-		product_title.text = product_name
-		product_title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-		product_title.custom_minimum_size.x = 0
-		product_title.add_theme_font_size_override("font_size", 22)
-		product_title.add_theme_color_override("font_color", Color("#FFF0B5"))
-		product_title.add_theme_color_override("font_outline_color", Color("#3A080E"))
-		product_title.add_theme_constant_override("outline_size", 3)
-		product_title.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		info_box.add_child(product_title)
-
-		var price_badge := PanelContainer.new()
-		price_badge.custom_minimum_size = Vector2(104, 40)
-		price_badge.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
-		price_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
-
-		var price_style := StyleBoxFlat.new()
-		price_style.bg_color = Color("#FFD768")
-		price_style.border_color = Color("#FFE9A0")
-		price_style.set_border_width_all(2)
-		price_style.set_corner_radius_all(10)
-		price_badge.add_theme_stylebox_override("panel", price_style)
-		info_box.add_child(price_badge)
-
-		var price_label := Label.new()
-		price_label.text = price_text
-		price_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		price_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-		price_label.add_theme_font_size_override("font_size", 18)
-		price_label.add_theme_color_override("font_color", Color("#3A080E"))
-		price_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		price_badge.add_child(price_label)
-
-		var shop_button := Button.new()
-		shop_button.text = "VIEW IN SHOP   ›"
-		shop_button.custom_minimum_size.y = 56
-		shop_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		shop_button.add_theme_font_size_override("font_size", 16)
-		shop_button.add_theme_color_override("font_color", Color("#FFF0B5"))
-		shop_button.add_theme_color_override("font_hover_color", Color.WHITE)
-		shop_button.add_theme_color_override("font_pressed_color", Color.WHITE)
-
-		var button_style := StyleBoxFlat.new()
-		button_style.bg_color = Color("#E30620")
-		button_style.border_color = Color("#FFE36E")
-		button_style.set_border_width_all(2)
-		button_style.set_corner_radius_all(12)
-		button_style.shadow_color = Color(0, 0, 0, 0.50)
-		button_style.shadow_size = 6
-		button_style.shadow_offset = Vector2(0, 3)
-		shop_button.add_theme_stylebox_override("normal", button_style)
-
-		var button_hover := button_style.duplicate() as StyleBoxFlat
-		button_hover.bg_color = Color("#FF1733")
-		shop_button.add_theme_stylebox_override("hover", button_hover)
-		shop_button.add_theme_stylebox_override("focus", button_hover)
-
-		var button_pressed := button_style.duplicate() as StyleBoxFlat
-		button_pressed.bg_color = Color("#9E071A")
-		shop_button.add_theme_stylebox_override("pressed", button_pressed)
-
-		if product_url == "":
-			shop_button.disabled = true
-		else:
-			shop_button.pressed.connect(
-				_open_more_link.bind(product_url)
-			)
-
-		info_box.add_child(shop_button)
-
+	var footer := PanelContainer.new()
+	footer.add_theme_stylebox_override("panel", _ui_style(Color("#29070F"), 12, 1, 12))
+	content.add_child(footer)
+	var footer_box := VBoxContainer.new()
+	footer_box.add_theme_constant_override("separation", 8)
+	footer.add_child(footer_box)
+	footer_box.add_child(_ui_label("See everything from The Spot", 16, TEXT))
+	footer_box.add_child(_ui_label("Browse the complete collection and check out securely on the official shop.", 12, MUTED))
+	footer_box.add_child(_ui_action("OPEN THE FULL SHOP   ›", _open_more_link.bind("https://thespotlounge.com/shop/")))
 	var bottom_space := Control.new()
-	bottom_space.custom_minimum_size.y = 26
+	bottom_space.custom_minimum_size.y = 22
+	bottom_space.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	content.add_child(bottom_space)
 
-	
+
+func _shop_section_heading(title: String, trailing: String) -> HBoxContainer:
+	var row := HBoxContainer.new()
+	row.alignment = BoxContainer.ALIGNMENT_CENTER
+	row.add_theme_constant_override("separation", 8)
+	var heading := _ui_label(title, 13, TEXT)
+	heading.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	heading.add_theme_font_size_override("font_size", 13)
+	row.add_child(heading)
+	if not trailing.is_empty():
+		row.add_child(_ui_label(trailing, 11, GOLD))
+	return row
+
+
+func _get_shop_categories() -> Array[String]:
+	var found := {"All": true}
+	for product in shop_products:
+		if product is Dictionary:
+			found[_shop_category_for_product(product)] = true
+	var options: Array[String] = ["All"]
+	for category in ["Apparel", "Hats & Swag", "Recovery Books"]:
+		if found.has(category):
+			options.append(category)
+	var extras: Array[String] = []
+	for category in found.keys():
+		if category != "All" and not options.has(category):
+			extras.append(str(category))
+	extras.sort()
+	options.append_array(extras)
+	return options
+
+
+func _shop_category_for_product(product: Dictionary) -> String:
+	var product_name := str(product.get("name", "")).to_lower()
+	var category_text := ""
+	var product_categories = product.get("categories", [])
+	if product_categories is Array:
+		for category in product_categories:
+			if category is Dictionary:
+				category_text += " " + str(category.get("name", "")) + " " + str(category.get("slug", ""))
+	var combined := (product_name + " " + category_text).to_lower()
+	if combined.contains("book") or combined.contains("literature") or combined.contains("big book"):
+		return "Recovery Books"
+	if combined.contains("hat") or combined.contains("cap") or combined.contains("swag") or combined.contains("mug") or combined.contains("sticker") or combined.contains("backpack") or combined.contains("bag"):
+		return "Hats & Swag"
+	if combined.contains("apparel") or combined.contains("clothing") or combined.contains("shirt") or combined.contains("tee") or combined.contains("tank") or combined.contains("hoodie") or combined.contains("sweatshirt"):
+		return "Apparel"
+	if product_categories is Array and not product_categories.is_empty() and product_categories[0] is Dictionary:
+		var custom_name := _decode_text(str(product_categories[0].get("name", "Other"))).strip_edges()
+		if not custom_name.is_empty():
+			return custom_name
+	return "Other"
+
+
+func _add_shop_category_filters(categories: Array[String]) -> void:
+	var filters := HFlowContainer.new()
+	filters.add_theme_constant_override("h_separation", 7)
+	filters.add_theme_constant_override("v_separation", 7)
+	filters.mouse_filter = Control.MOUSE_FILTER_PASS
+	content.add_child(filters)
+	var group := ButtonGroup.new()
+	for category in categories:
+		var chip := Button.new()
+		chip.text = category
+		chip.toggle_mode = true
+		chip.button_group = group
+		chip.button_pressed = category == shop_active_category
+		chip.custom_minimum_size = Vector2(0, 38)
+		chip.focus_mode = Control.FOCUS_NONE
+		chip.add_theme_font_size_override("font_size", 12)
+		chip.add_theme_color_override("font_color", TEXT)
+		chip.add_theme_color_override("font_hover_color", TEXT)
+		chip.add_theme_color_override("font_pressed_color", Color("#3A1018"))
+		chip.add_theme_stylebox_override("normal", _ui_style(Color("#3B1019"), 17, 1, 10))
+		chip.add_theme_stylebox_override("hover", _ui_style(Color("#541522"), 17, 1, 10))
+		chip.add_theme_stylebox_override("pressed", _ui_style(GOLD, 17, 1, 10))
+		chip.pressed.connect(_select_shop_category.bind(category))
+		filters.add_child(chip)
+
+
+func _select_shop_category(category: String) -> void:
+	shop_active_category = category
+	shop_product_page = 0
+	show_shop()
+
+
+func _change_shop_page(direction: int) -> void:
+	shop_product_page = maxi(0, shop_product_page + direction)
+	show_shop()
+
+
+func _add_shop_product_card(product: Dictionary) -> void:
+	var product_name := _decode_text(str(product.get("name", "Unnamed Product")))
+	var product_url := str(product.get("permalink", ""))
+	var product_images = product.get("images", [])
+	var image_urls: Array[String] = []
+	if product_images is Array:
+		for product_image_data in product_images:
+			if not product_image_data is Dictionary:
+				continue
+			var candidate_url := str(product_image_data.get("src", product_image_data.get("thumbnail", ""))).strip_edges()
+			if not candidate_url.is_empty() and not image_urls.has(candidate_url):
+				image_urls.append(candidate_url)
+	var image_url := image_urls[0] if not image_urls.is_empty() else ""
+
+	var prices = product.get("prices", {})
+	var minor_unit := int(prices.get("currency_minor_unit", 2)) if prices is Dictionary else 2
+	var raw_price := str(prices.get("price", "0")) if prices is Dictionary else "0"
+	var price_value := float(raw_price) / pow(10.0, minor_unit)
+	var currency_symbol := str(prices.get("currency_symbol", "$")) if prices is Dictionary else "$"
+	var price_text := currency_symbol + ("%.2f" % price_value)
+	var has_options := bool(product.get("has_options", false))
+	if has_options:
+		price_text = "From " + price_text
+
+	var product_card := PanelContainer.new()
+	product_card.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	product_card.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	product_card.modulate.a = 0.0
+	product_card.scale = Vector2(0.99, 0.99)
+	var card_style := StyleBoxFlat.new()
+	card_style.bg_color = CARD
+	card_style.border_color = Color("#8D3A4C")
+	card_style.set_border_width_all(1)
+	card_style.set_corner_radius_all(17)
+	card_style.shadow_color = Color(0, 0, 0, 0.42)
+	card_style.shadow_size = 3
+	card_style.shadow_offset = Vector2(0, 3)
+	card_style.content_margin_left = 9
+	card_style.content_margin_right = 9
+	card_style.content_margin_top = 9
+	card_style.content_margin_bottom = 11
+	product_card.add_theme_stylebox_override("panel", card_style)
+	content.add_child(product_card)
+	_animate_section(product_card)
+
+	var product_layout := VBoxContainer.new()
+	product_layout.add_theme_constant_override("separation", 10)
+	product_layout.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	product_card.add_child(product_layout)
+
+	var image_frame := PanelContainer.new()
+	image_frame.custom_minimum_size = Vector2.ZERO
+	image_frame.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	image_frame.size_flags_vertical = Control.SIZE_FILL
+	image_frame.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var image_style := StyleBoxFlat.new()
+	image_style.bg_color = Color("#21070C")
+	image_style.border_color = Color("#64303A")
+	image_style.set_border_width_all(1)
+	image_style.set_corner_radius_all(10)
+	image_style.content_margin_left = 0
+	image_style.content_margin_right = 0
+	image_style.content_margin_top = 0
+	image_style.content_margin_bottom = 0
+	image_frame.add_theme_stylebox_override("panel", image_style)
+	product_layout.add_child(image_frame)
+
+	var product_image := TextureRect.new()
+	product_image.custom_minimum_size = Vector2(0, 280)
+	product_image.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	product_image.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	product_image.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	product_image.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
+	product_image.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	product_image.set_meta("shop_product_photo", true)
+	product_image.resized.connect(_fit_shop_product_image.bind(product_image))
+	image_frame.add_child(product_image)
+	if not image_url.is_empty():
+		_load_product_image(image_url, product_image)
+	else:
+		product_image.texture = load("res://assets/Spotlogo.png")
+	_fit_shop_product_image.call_deferred(product_image)
+	if image_urls.size() > 1:
+		product_layout.add_child(_ui_label("VIEW PRODUCT PHOTOS", 10, MUTED))
+		var gallery := HFlowContainer.new()
+		gallery.add_theme_constant_override("h_separation", 8)
+		gallery.add_theme_constant_override("v_separation", 6)
+		gallery.mouse_filter = Control.MOUSE_FILTER_PASS
+		product_layout.add_child(gallery)
+		var gallery_group := ButtonGroup.new()
+		for image_index in range(mini(image_urls.size(), 4)):
+			var thumbnail_button := Button.new()
+			thumbnail_button.custom_minimum_size = Vector2(58, 58)
+			thumbnail_button.toggle_mode = true
+			thumbnail_button.button_group = gallery_group
+			thumbnail_button.button_pressed = image_index == 0
+			thumbnail_button.focus_mode = Control.FOCUS_NONE
+			thumbnail_button.tooltip_text = "Product photo %d" % (image_index + 1)
+			thumbnail_button.add_theme_stylebox_override("normal", _ui_style(Color("#21070C"), 9, 1, 2))
+			thumbnail_button.add_theme_stylebox_override("hover", _ui_style(Color("#541522"), 9, 1, 2))
+			thumbnail_button.add_theme_stylebox_override("pressed", _ui_style(Color("#5B1725"), 9, 2, 2))
+			var thumbnail := TextureRect.new()
+			thumbnail.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+			thumbnail.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+			thumbnail.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
+			thumbnail.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
+			thumbnail.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			thumbnail.set_meta("shop_thumbnail", true)
+			thumbnail_button.add_child(thumbnail)
+			_load_product_image(image_urls[image_index], thumbnail)
+			thumbnail_button.pressed.connect(_select_shop_gallery_image.bind(image_urls[image_index], product_image))
+			gallery.add_child(thumbnail_button)
+
+	var details := VBoxContainer.new()
+	details.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	details.add_theme_constant_override("separation", 5)
+	details.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	product_layout.add_child(details)
+	var title := _ui_label(product_name, 19, TEXT)
+	title.add_theme_constant_override("outline_size", 0)
+	details.add_child(title)
+	if has_options:
+		details.add_child(_ui_label("Sizes and colors on the product page", 12, MUTED))
+	details.add_child(_ui_label(price_text, 18, GOLD))
+
+	var shop_button := Button.new()
+	shop_button.text = "CHOOSE OPTIONS   ›" if has_options else "VIEW ITEM   ›"
+	shop_button.custom_minimum_size.y = 48
+	shop_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	shop_button.focus_mode = Control.FOCUS_NONE
+	shop_button.add_theme_font_size_override("font_size", 14)
+	shop_button.add_theme_color_override("font_color", Color("#FFF0B5"))
+	shop_button.add_theme_color_override("font_hover_color", Color.WHITE)
+	shop_button.add_theme_color_override("font_pressed_color", Color("#FFF0B5"))
+	shop_button.add_theme_stylebox_override("normal", _ui_style(Color("#59101E"), 10, 1, 6))
+	shop_button.add_theme_stylebox_override("hover", _ui_style(Color("#741326"), 10, 1, 6))
+	shop_button.add_theme_stylebox_override("pressed", _ui_style(Color("#3D0A14"), 10, 1, 6))
+	if product_url.is_empty():
+		shop_button.disabled = true
+	else:
+		shop_button.pressed.connect(_open_more_link.bind(product_url))
+	details.add_child(shop_button)
+
+
+func _select_shop_gallery_image(image_url: String, target: TextureRect) -> void:
+	if is_instance_valid(target) and not image_url.is_empty():
+		_load_product_image(image_url, target)
+
+func _fit_shop_product_image(photo: TextureRect) -> void:
+	if not is_instance_valid(photo) or photo.size.x <= 0:
+		return
+	var aspect := 1.0
+	if photo.texture != null:
+		var dimensions := photo.texture.get_size()
+		if dimensions.x > 0:
+			aspect = dimensions.y / dimensions.x
+	var desired_height := ceilf(photo.size.x * aspect)
+	if absf(photo.custom_minimum_size.y - desired_height) > 0.5:
+		photo.custom_minimum_size.y = desired_height
+
+
+func _add_shop_status_card(title: String, detail: String, show_retry: bool) -> void:
+	var panel := PanelContainer.new()
+	panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	panel.add_theme_stylebox_override("panel", _ui_style(Color("#350913"), 14, 1, 16))
+	content.add_child(panel)
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 10)
+	panel.add_child(box)
+	box.add_child(_ui_label(title, 18, TEXT))
+	box.add_child(_ui_label(detail, 13, MUTED))
+	if show_retry:
+		box.add_child(_ui_action("TRY AGAIN", _retry_shop_request))
+		box.add_child(_ui_action("OPEN THE FULL SHOP   ›", _open_more_link.bind("https://thespotlounge.com/shop/")))
+
+
+func _retry_shop_request() -> void:
+	shop_load_error = ""
+	show_shop()
+
+
 func _on_shop_request_completed(
 	_result: int,
 	_response_code: int,
@@ -4011,32 +2375,36 @@ func _on_shop_request_completed(
 	body: PackedByteArray
 ) -> void:
 	if _result != HTTPRequest.RESULT_SUCCESS:
-		print("SHOP REQUEST FAILED: ", _result)
+		shop_load_error = "Check your connection and try again, or open the full shop online."
+		if title_label != null and title_label.text == "Shop":
+			show_shop()
 		return
 
 	if _response_code < 200 or _response_code >= 300:
-		print("SHOP HTTP ERROR: ", _response_code)
+		shop_load_error = "The store responded with an error. Please try again in a moment."
+		if title_label != null and title_label.text == "Shop":
+			show_shop()
 		return
 
 	var json := JSON.new()
 	var parse_error := json.parse(body.get_string_from_utf8())
 
 	if parse_error != OK:
-		print(
-			"SHOP JSON ERROR: ",
-			json.get_error_message(),
-			" at line ",
-			json.get_error_line()
-		)
+		shop_load_error = "The store sent an unreadable response. Please try again."
+		if title_label != null and title_label.text == "Shop":
+			show_shop()
 		return
 
 	var data = json.data
 
 	if not data is Array:
-		print("SHOP API ERROR: Response was not an array")
+		shop_load_error = "The store sent an unreadable response. Please try again."
+		if title_label != null and title_label.text == "Shop":
+			show_shop()
 		return
 
 	shop_products = data
+	shop_load_error = ""
 
 	var _cache_file := FileAccess.open(
 		"user://shop_cache.json",
@@ -4067,65 +2435,109 @@ func _on_shop_request_completed(
 
 	print("SHOP PRODUCTS LOADED: ", shop_products.size())
 		
-func _load_product_image(_url: String, _target: TextureRect) -> void:
-	var _cache_path: String = "user://shop_image_" + str(_url.hash()) + ".cache"
-
-	if FileAccess.file_exists(_cache_path):
-		var _file = FileAccess.open(_cache_path, FileAccess.READ)
-		var _cached_body: PackedByteArray = _file.get_buffer(_file.get_length())
-		_apply_product_image_bytes(_cached_body, _target)
+func _load_product_image(url: String, target: TextureRect) -> void:
+	if not is_instance_valid(target) or url.is_empty():
 		return
-
-	var _image_request = HTTPRequest.new()
-	add_child(_image_request)
-	_image_request.request_completed.connect(
-		_on_product_image_loaded.bind(_target, _image_request, _cache_path)
-	)
-	_image_request.request(_url)
-
-
-func _on_product_image_loaded(
-	_result: int,
-	_response_code: int,
-	_headers: PackedStringArray,
-	_body: PackedByteArray,
-	_target: TextureRect,
-	_request: HTTPRequest,
-	_cache_path: String
-) -> void:
-	if _response_code >= 200 and _response_code < 300:
-		var _file = FileAccess.open(_cache_path, FileAccess.WRITE)
-		_file.store_buffer(_body)
-
-		_apply_product_image_bytes(_body, _target)
-
-	_request.queue_free()
+	# Each target has a revision, so a slower photo cannot overwrite a new selection.
+	var revision := int(target.get_meta("image_revision", 0)) + 1
+	target.set_meta("image_revision", revision)
+	product_image_queue.append({"url": url, "target": weakref(target), "revision": revision})
+	if not is_instance_valid(product_image_timer):
+		product_image_timer = Timer.new()
+		product_image_timer.wait_time = 0.10
+		product_image_timer.timeout.connect(_pump_product_images)
+		add_child(product_image_timer)
+	product_image_timer.start()
 
 
-func _apply_product_image_bytes(_body: PackedByteArray, _target: TextureRect) -> void:
-	var _image = Image.new()
-	var _load_error = _image.load_jpg_from_buffer(_body)
+func _cancel_product_images() -> void:
+	product_image_queue.clear()
+	for record in product_image_active.values():
+		var request: HTTPRequest = record["request"]
+		if is_instance_valid(request):
+			request.cancel_request()
+			request.queue_free()
+	product_image_active.clear()
+	if is_instance_valid(product_image_timer):
+		product_image_timer.stop()
 
-	if _load_error != OK:
-		_load_error = _image.load_png_from_buffer(_body)
 
-	if _load_error != OK:
-		_load_error = _image.load_webp_from_buffer(_body)
+func _pump_product_images() -> void:
+	if product_image_queue.is_empty():
+		if product_image_active.is_empty():
+			product_image_timer.stop()
+		return
+	# Only one download/decode at a time. Cached images also process one per tick.
+	if not product_image_active.is_empty():
+		return
+	var record: Dictionary = product_image_queue.pop_front()
+	var target = record["target"].get_ref()
+	if not is_instance_valid(target) or int(target.get_meta("image_revision", 0)) != int(record["revision"]):
+		return
+	var url: String = record["url"]
+	var cache_path := "user://shop_image_" + str(url.hash()) + ".cache"
+	if FileAccess.file_exists(cache_path):
+		var cached := FileAccess.open(cache_path, FileAccess.READ)
+		if cached != null and cached.get_length() <= 8 * 1024 * 1024:
+			_apply_product_image_bytes(cached.get_buffer(cached.get_length()), target)
+			return
+	var request := HTTPRequest.new()
+	request.use_threads = true
+	request.timeout = 12.0
+	request.body_size_limit = 8 * 1024 * 1024
+	add_child(request)
+	var request_id := request.get_instance_id()
+	record["request"] = request
+	record["cache_path"] = cache_path
+	product_image_active[request_id] = record
+	request.request_completed.connect(_on_product_image_loaded.bind(request_id))
+	if request.request(url) != OK:
+		product_image_active.erase(request_id)
+		request.queue_free()
 
-	if _load_error == OK:
-		_target.texture = ImageTexture.create_from_image(_image)
 
-func _on_events_request_completed(_result: int, _response_code: int, _headers: PackedStringArray, _body: PackedByteArray) -> void:
-	var data = JSON.parse_string(_body.get_string_from_utf8())
+func _on_product_image_loaded(result: int, response_code: int, _headers: PackedStringArray, body: PackedByteArray, request_id: int) -> void:
+	if not product_image_active.has(request_id):
+		return
+	var record: Dictionary = product_image_active[request_id]
+	product_image_active.erase(request_id)
+	var request: HTTPRequest = record["request"]
+	request.queue_free()
+	var target = record["target"].get_ref()
+	if not is_instance_valid(target) or int(target.get_meta("image_revision", 0)) != int(record["revision"]):
+		return
+	if result == HTTPRequest.RESULT_SUCCESS and response_code >= 200 and response_code < 300:
+		var file := FileAccess.open(str(record["cache_path"]), FileAccess.WRITE)
+		if file != null:
+			file.store_buffer(body)
+		_apply_product_image_bytes(body, target)
 
-	if data is Array:
-		events_data = data
-		var _cache_file = FileAccess.open("user://events_cache.json", FileAccess.WRITE)
-		_cache_file.store_string(JSON.stringify(events_data))
-		if title_label.text == "Events":
-			show_events()
-	else:
-		print("EVENTS API ERROR")
+
+func _apply_product_image_bytes(body: PackedByteArray, target: TextureRect) -> void:
+	if not is_instance_valid(target) or body.is_empty() or body.size() > 8 * 1024 * 1024:
+		return
+	var image := Image.new()
+	var load_error := ERR_FILE_UNRECOGNIZED
+	# Choose the decoder from the signature rather than logging errors for each
+	# wrong-format attempt (the store serves JPG, PNG and WebP).
+	if body.size() >= 3 and body[0] == 255 and body[1] == 216:
+		load_error = image.load_jpg_from_buffer(body)
+	elif body.size() >= 8 and body[0] == 137 and body[1] == 80 and body[2] == 78 and body[3] == 71:
+		load_error = image.load_png_from_buffer(body)
+	elif body.size() >= 12 and body.slice(0, 4).get_string_from_ascii() == "RIFF" and body.slice(8, 12).get_string_from_ascii() == "WEBP":
+		load_error = image.load_webp_from_buffer(body)
+	if load_error != OK:
+		return
+	var max_edge := 128 if target.has_meta("shop_thumbnail") else 1024
+	var longest_edge := maxi(image.get_width(), image.get_height())
+	if longest_edge > max_edge:
+		var scale_factor := float(max_edge) / float(longest_edge)
+		image.resize(maxi(1, roundi(image.get_width() * scale_factor)), maxi(1, roundi(image.get_height() * scale_factor)), Image.INTERPOLATE_BILINEAR)
+	target.texture = ImageTexture.create_from_image(image)
+	if target.has_meta("shop_product_photo"):
+		_fit_shop_product_image(target)
+	if target.has_meta("event_poster"):
+		_fit_event_poster(target)
 
 func _on_membership_request_completed(_result: int, _response_code: int, _headers: PackedStringArray, _body: PackedByteArray) -> void:
 	var data = JSON.parse_string(_body.get_string_from_utf8())
@@ -4170,6 +2582,7 @@ func _on_meetings_request_completed(_result: int, _response_code: int, _headers:
 
 		print("MEETING CELLS FOUND: ", meeting_cells.size())
 		print("MEETINGS PARSED: ", meetings_data.size())
+		meetings_last_updated = Time.get_time_string_from_unix_time(int(Time.get_unix_time_from_system()) + PHOENIX_UTC_OFFSET).substr(0, 5)
 		var _cache_file = FileAccess.open("user://meetings_cache.json", FileAccess.WRITE)
 		_cache_file.store_string(JSON.stringify(meetings_data))
 		if title_label.text == "Meetings":
@@ -4189,9 +2602,20 @@ func _setup_background_music() -> void:
 
 	var settings := ConfigFile.new()
 	if settings.load("user://audio_settings.cfg") == OK:
-		background_music_enabled = bool(
-			settings.get_value("audio", "music_enabled", true)
+		var preference_version := int(
+			settings.get_value("audio", "preference_version", 0)
 		)
+		if preference_version < MUSIC_PREFERENCE_VERSION:
+			# Restore music after the previous touch bug could toggle it off by accident.
+			background_music_enabled = true
+			settings.set_value("audio", "music_enabled", true)
+			settings.set_value("audio", "preference_version", MUSIC_PREFERENCE_VERSION)
+			if settings.save("user://audio_settings.cfg") != OK:
+				push_warning("Could not restore the background music preference.")
+		else:
+			background_music_enabled = bool(
+				settings.get_value("audio", "music_enabled", true)
+			)
 
 	var music := load(
 		"res://assets/audio/spot_background.mp3"
@@ -4214,18 +2638,21 @@ func _start_background_music() -> void:
 
 	if not is_instance_valid(background_music_player):
 		return
-	if background_music_started:
+	if not background_music_enabled:
+		return
+	if background_music_player.playing:
+		background_music_player.stream_paused = false
+		background_music_started = true
 		return
 
 	background_music_started = true
-
-	if background_music_enabled:
-		background_music_player.volume_db = -40.0
-		background_music_player.play()
-		var fade := create_tween()
-		fade.tween_property(
-			background_music_player, "volume_db",-32.0, 1.5
-		)
+	background_music_player.stream_paused = false
+	background_music_player.volume_db = -40.0
+	background_music_player.play()
+	var fade := create_tween()
+	fade.tween_property(
+		background_music_player, "volume_db", -32.0, 1.5
+	)
 
 
 func _set_background_music_enabled(enabled: bool) -> void:
@@ -4233,6 +2660,7 @@ func _set_background_music_enabled(enabled: bool) -> void:
 
 	var settings := ConfigFile.new()
 	settings.set_value("audio", "music_enabled", enabled)
+	settings.set_value("audio", "preference_version", MUSIC_PREFERENCE_VERSION)
 	var save_error := settings.save("user://audio_settings.cfg")
 	if save_error != OK:
 		push_warning("Could not save the music preference.")
@@ -4242,20 +2670,25 @@ func _set_background_music_enabled(enabled: bool) -> void:
 
 	if not enabled:
 		background_music_player.stop()
-	elif background_music_started:
+	else:
+		background_music_started = true
+		background_music_player.stream_paused = false
 		background_music_player.volume_db = -32.0
 		background_music_player.play()
 
 
 func _notification(what: int) -> void:
-	if not is_instance_valid(background_music_player):
-		return
-
 	if what == NOTIFICATION_APPLICATION_PAUSED:
-		background_music_player.stream_paused = true
-	elif what == NOTIFICATION_APPLICATION_RESUMED:
-		background_music_player.stream_paused = false
-
+		if is_instance_valid(background_music_player):
+			background_music_player.stream_paused = true
+	elif what == NOTIFICATION_APPLICATION_RESUMED or what == NOTIFICATION_APPLICATION_FOCUS_IN:
+		if is_instance_valid(background_music_player):
+			background_music_player.stream_paused = false
+			if background_music_enabled and background_music_started and not background_music_player.playing:
+				_start_background_music()
+		if is_instance_valid(events_request) and is_instance_valid(content):
+			_check_event_expiry()
+			_refresh_events(true)
 
 func _add_background_music_control() -> void:
 	_setup_background_music()
@@ -4266,7 +2699,7 @@ func _add_background_music_control() -> void:
 
 	var music_style := StyleBoxFlat.new()
 	music_style.bg_color = Color("#4A0612")
-	music_style.border_color = Color("#FFE36E")
+	music_style.border_color = Color("#8D3A4C")
 	music_style.set_border_width_all(1)
 	music_style.set_corner_radius_all(14)
 	music_style.content_margin_left = 14
@@ -4278,11 +2711,11 @@ func _add_background_music_control() -> void:
 
 	var music_toggle := CheckButton.new()
 	music_toggle.text = "Background music"
-	music_toggle.custom_minimum_size.y = 56
+	music_toggle.custom_minimum_size.y = 42
 	music_toggle.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	music_toggle.focus_mode = Control.FOCUS_NONE
 	music_toggle.mouse_filter = Control.MOUSE_FILTER_PASS
-	music_toggle.add_theme_font_size_override("font_size", 18)
+	music_toggle.add_theme_font_size_override("font_size", 16)
 	music_toggle.add_theme_color_override(
 		"font_color", Color("#FFF0B5")
 	)
@@ -4395,9 +2828,9 @@ func _on_update_request_completed(
 		else IOS_VERSION_CODE
 	)
 	var current_version_name := (
-		"7.0.0"
+		ANDROID_VERSION_NAME
 		if platform_key == "android"
-		else "1.1"
+		else IOS_VERSION_NAME
 	)
 	var default_store_url := (
 		ANDROID_STORE_URL
@@ -4579,3 +3012,536 @@ func _make_update_popup_button(
 
 func _open_app_store(store_url: String) -> void:
 	OS.shell_open(store_url)
+
+
+func _ui_style(fill: Color, radius: int = 12, border: int = 1, padding: int = 0) -> StyleBoxFlat:
+	var style := StyleBoxFlat.new()
+	style.bg_color = fill
+	style.border_color = Color("#8D3A4C")
+	style.set_border_width_all(border)
+	style.set_corner_radius_all(radius)
+	style.content_margin_left = padding
+	style.content_margin_right = padding
+	style.content_margin_top = padding
+	style.content_margin_bottom = padding
+	return style
+
+func _ui_label(value: String, font_size: int, color: Color) -> Label:
+	var label := Label.new()
+	label.text = value
+	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	label.add_theme_font_size_override("font_size", font_size)
+	label.add_theme_color_override("font_color", color)
+	return label
+
+func _ui_action(value: String, action: Callable) -> Button:
+	var button := Button.new()
+	button.text = value
+	button.custom_minimum_size.y = 46
+	button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	button.mouse_force_pass_scroll_events = true
+	button.add_theme_font_size_override("font_size", 15)
+	button.add_theme_color_override("font_color", GOLD)
+	button.add_theme_stylebox_override("normal", _ui_style(Color("#5B0715"), 9, 1, 8))
+	button.add_theme_stylebox_override("hover", _ui_style(Color("#741326"), 9, 1, 8))
+	button.pressed.connect(action)
+	return button
+
+func _ui_text_card(heading: String, body: String) -> VBoxContainer:
+	var panel := PanelContainer.new()
+	panel.add_theme_stylebox_override("panel", _ui_style(CARD, 12, 1, 14))
+	content.add_child(panel)
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 6)
+	panel.add_child(box)
+	box.add_child(_ui_label(heading, 20, TEXT))
+	if not body.is_empty():
+		box.add_child(_ui_label(body, 14, MUTED))
+	return box
+
+func _decode_text(raw: String) -> String:
+	return raw.replace("&amp;", "&").replace("&#8216;", "'").replace("&#8217;", "'").replace("&#8211;", "–").replace("&#8230;", "…").replace("&nbsp;", " ").replace("&#038;", "&").replace("&quot;", '"')
+
+func _ui_meeting_row(meeting: Dictionary, on_home: bool) -> PanelContainer:
+	var panel := PanelContainer.new()
+	panel.add_theme_stylebox_override("panel", _ui_style(CARD, 11, 1, 12))
+	panel.mouse_filter = Control.MOUSE_FILTER_PASS if on_home else Control.MOUSE_FILTER_IGNORE
+	if on_home:
+		panel.gui_input.connect(_on_home_meeting_row_input.bind(panel))
+	var row := HBoxContainer.new()
+	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row.add_theme_constant_override("separation", 12)
+	panel.add_child(row)
+	var badge := PanelContainer.new()
+	badge.custom_minimum_size = Vector2(62, 62)
+	badge.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	badge.add_theme_stylebox_override("panel", _ui_style(GOLD, 9, 0, 5))
+	row.add_child(badge)
+	var time := str(meeting.get("time", "")).replace(" ", "").replace("AM", "\nAM").replace("PM", "\nPM")
+	var time_label := _ui_label(time, 17, Color("#351016"))
+	time_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	time_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	badge.add_child(time_label)
+	var info := VBoxContainer.new()
+	info.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	info.alignment = BoxContainer.ALIGNMENT_CENTER
+	info.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	info.add_theme_constant_override("separation", 4)
+	row.add_child(info)
+	var parts := _decode_text(str(meeting.get("meeting", ""))).split("|", false)
+	info.add_child(_ui_label(parts[0].strip_edges() if not parts.is_empty() else "Meeting", 17, TEXT))
+	var details := PackedStringArray()
+	for i in range(1, parts.size()):
+		details.append(parts[i].strip_edges())
+	var room := _decode_text(str(meeting.get("room", "")))
+	if not room.is_empty():
+		details.append(room)
+	if not details.is_empty():
+		info.add_child(_ui_label(" • ".join(details), 13, MUTED))
+	return panel
+
+func _sync_navigation(page: String) -> void:
+	var selected := "Home" if page == "Welcome Home" else page
+	if page in ["Founders", "About the Founders", "VIP Membership", "ABOUT THE FOUNDERS", "VIP MEMBERSHIP", "Contact & Location"]:
+		selected = "More"
+	for button in nav.get_children():
+		if button is Button:
+			var active: bool = str(button.get_meta("page", "")) == selected
+			button.set_pressed_no_signal(active)
+			var stack := button.get_child(0) as VBoxContainer
+			var icon := stack.get_child(0) as NavIcon
+			icon.icon_color = GOLD if active else MUTED
+			icon.queue_redraw()
+			var label := stack.get_child(1) as Label
+			label.add_theme_color_override("font_color", GOLD if active else MUTED)
+
+func _update_content_width() -> void:
+	if not is_instance_valid(shell_margin):
+		return
+	var width := get_viewport_rect().size.x
+	var inset := int(maxf(14.0, (width - 680.0) / 2.0))
+	shell_margin.add_theme_constant_override("margin_left", inset)
+	shell_margin.add_theme_constant_override("margin_right", inset)
+
+func _phoenix_date() -> Dictionary:
+	return Time.get_datetime_dict_from_unix_time(int(Time.get_unix_time_from_system()) + PHOENIX_UTC_OFFSET)
+
+func _show_contact_location() -> void:
+	_clear("Contact & Location")
+	_add_page_header("Contact & Location", "Come on in. We're glad you're here.", "home", "")
+	var box := _ui_text_card("Visit The Spot", "4220 W Northern Ave, Suite 111\nPhoenix, Arizona")
+	_add_visit_photo(box)
+	box.add_child(_ui_action("Get Directions", _show_map_choice))
+	box.add_child(_ui_action("Call 480-249-0492", _open_more_link.bind("tel:4802490492")))
+	box.add_child(_ui_action("Email The Spot", _open_more_link.bind("mailto:thespotphoenix@gmail.com")))
+	content.add_child(_ui_action("Back to More", show_more))
+
+func _add_visit_photo(box: VBoxContainer) -> void:
+	var photo_path := "res://assets/spot_front_enhanced_v6.png"
+	if not ResourceLoader.exists(photo_path):
+		return
+	var photo := TextureRect.new()
+	photo.texture = load(photo_path)
+	photo.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	photo.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	photo.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	photo.custom_minimum_size.y = 200
+	photo.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
+	photo.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	photo.resized.connect(_fit_event_poster.bind(photo))
+	box.add_child(photo)
+	box.move_child(photo, 0)
+	_fit_event_poster.call_deferred(photo)
+
+# Event records stay intact; only dated, unexpired events enter Upcoming.
+func _load_event_metadata() -> void:
+	if FileAccess.file_exists("user://event_dates_v2.json"):
+		var file := FileAccess.open("user://event_dates_v2.json", FileAccess.READ)
+		if file != null:
+			var value = JSON.parse_string(file.get_as_text())
+			if value is Dictionary:
+				event_metadata = value
+
+func _save_event_metadata() -> void:
+	var file := FileAccess.open("user://event_dates_v2.json", FileAccess.WRITE)
+	if file != null:
+		file.store_string(JSON.stringify(event_metadata))
+
+func _refresh_events(force: bool = false) -> void:
+	if not is_instance_valid(events_request) or events_refreshing:
+		return
+	if not force and events_last_refresh_ticks >= 0 and Time.get_ticks_msec() - events_last_refresh_ticks < 60000:
+		return
+	events_refreshing = true
+	events_feed_page = 1
+	events_feed_pending.clear()
+	events_last_error = ""
+	_request_event_feed_page()
+
+func _request_event_feed_page() -> void:
+	var url := EVENTS_URL + "&page=" + str(events_feed_page) + "&refresh=" + str(Time.get_unix_time_from_system())
+	var error := events_request.request(url)
+	if error != OK:
+		events_refreshing = false
+		events_last_error = "Couldn't refresh events. Please try again."
+		_refresh_events_view()
+
+func _on_events_request_completed(result: int, response_code: int, headers: PackedStringArray, body: PackedByteArray) -> void:
+	if result != HTTPRequest.RESULT_SUCCESS or response_code < 200 or response_code >= 300:
+		events_refreshing = false
+		events_last_error = "Couldn't refresh events. Showing saved information where available."
+		_queue_event_dates(false)
+		_refresh_events_view()
+		return
+	var data = JSON.parse_string(body.get_string_from_utf8())
+	if not data is Array:
+		events_refreshing = false
+		events_last_error = "Event information is temporarily unavailable."
+		_refresh_events_view()
+		return
+	for record in data:
+		if record is Dictionary and str(record.get("status", "publish")) == "publish":
+			events_feed_pending.append(record)
+	var total_pages := 1
+	for header in headers:
+		if header.to_lower().begins_with("x-wp-totalpages:"):
+			total_pages = int(header.split(":", false, 1)[1].strip_edges())
+	if events_feed_page < total_pages:
+		events_feed_page += 1
+		_request_event_feed_page.call_deferred()
+		return
+	# Commit only after all pages succeed, so partial failures don't remove events.
+	events_data = events_feed_pending.duplicate(true)
+	events_feed_pending.clear()
+	events_refreshing = false
+	events_last_refresh_ticks = Time.get_ticks_msec()
+	var file := FileAccess.open("user://events_cache.json", FileAccess.WRITE)
+	if file != null:
+		file.store_string(JSON.stringify(events_data))
+	_queue_event_dates(true)
+	_refresh_events_view()
+
+func _queue_event_dates(refresh_known: bool) -> void:
+	for record in events_data:
+		if not record is Dictionary:
+			continue
+		var url := str(record.get("link", ""))
+		if not url.begins_with("https://thespotlounge.com/"):
+			continue
+		if (refresh_known or not event_metadata.has(url)) and not event_detail_active.has(url) and not event_detail_queue.has(url):
+			event_detail_queue.append(url)
+	_pump_event_dates()
+
+func _pump_event_dates() -> void:
+	while event_detail_active.size() < 3 and not event_detail_queue.is_empty():
+		var url: String = str(event_detail_queue.pop_front())
+		var request := HTTPRequest.new()
+		request.timeout = 15.0
+		add_child(request)
+		event_detail_active[url] = request
+		request.request_completed.connect(_on_event_dates_received.bind(request, url))
+		var separator := "&" if url.contains("?") else "?"
+		if request.request(url + separator + "app_refresh=" + str(Time.get_unix_time_from_system())) != OK:
+			event_detail_active.erase(url)
+			request.queue_free()
+
+func _on_event_dates_received(result: int, code: int, _headers: PackedStringArray, body: PackedByteArray, request: HTTPRequest, url: String) -> void:
+	event_detail_active.erase(url)
+	if result == HTTPRequest.RESULT_SUCCESS and code >= 200 and code < 300:
+		var dates := _parse_event_page(body.get_string_from_utf8())
+		if not dates.is_empty():
+			event_metadata[url] = dates
+			_save_event_metadata()
+		else:
+			# Successful page with no date: never retain an outdated date as confirmed.
+			event_metadata.erase(url)
+			_save_event_metadata()
+	if is_instance_valid(request):
+		request.queue_free()
+	_pump_event_dates()
+	_check_event_expiry()
+
+func _parse_event_page(html: String) -> Dictionary:
+	# Prefer Event JSON-LD if the website supplies explicit start/end timestamps.
+	var scripts := RegEx.new()
+	scripts.compile('(?is)<script[^>]*type=["\u0027]application/ld\\+json["\u0027][^>]*>(.*?)</script>')
+	for block in scripts.search_all(html):
+		var value = JSON.parse_string(block.get_string(1))
+		var dates := _find_structured_event(value)
+		if not dates.is_empty():
+			return dates
+	# Current Divi event pages expose the event date in visible text, not the API.
+	var strip_scripts := RegEx.new()
+	strip_scripts.compile("(?is)<(script|style)[^>]*>.*?</\\1>")
+	var visible := strip_scripts.sub(html, " ", true)
+	var tags := RegEx.new()
+	tags.compile("<[^>]+>")
+	visible = _decode_text(tags.sub(visible, " ", true))
+	var spaces := RegEx.new()
+	spaces.compile("\\s+")
+	visible = spaces.sub(visible, " ", true)
+	var human_date := RegEx.new()
+	human_date.compile("(?i)\\b(January|February|March|April|May|June|July|August|September|October|November|December) ([0-9]{1,2}),? ([0-9]{4})(?: ([0-9]{1,2}):([0-9]{2})\\s*(am|pm))?")
+	var found := human_date.search(visible)
+	if found == null:
+		return {}
+	var months := ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+	var hour := int(found.get_string(4))
+	if not found.get_string(6).is_empty():
+		hour = hour % 12 + (12 if found.get_string(6).to_lower() == "pm" else 0)
+	var date := {"year": int(found.get_string(3)), "month": months.find(found.get_string(1).to_lower()) + 1, "day": int(found.get_string(2)), "hour": hour, "minute": int(found.get_string(5)), "second": 0}
+	var local_start := Time.get_unix_time_from_datetime_dict(date)
+	var start := local_start - PHOENIX_UTC_OFFSET
+	# No advertised end time: retain through the end of that Phoenix calendar day.
+	date["hour"] = 0
+	date["minute"] = 0
+	var end := Time.get_unix_time_from_datetime_dict(date) - PHOENIX_UTC_OFFSET + 86400
+	return {"start": start, "end": end, "label": found.get_string(0), "end_inferred": true}
+
+func _find_structured_event(value: Variant) -> Dictionary:
+	if value is Array:
+		for entry in value:
+			var found := _find_structured_event(entry)
+			if not found.is_empty():
+				return found
+	elif value is Dictionary:
+		var type_text := str(value.get("@type", ""))
+		if type_text.contains("Event") and value.has("startDate"):
+			var start := _parse_event_timestamp(str(value.get("startDate", "")))
+			var end := _parse_event_timestamp(str(value.get("endDate", "")))
+			if start > 0:
+				if end <= start:
+					var local_date := Time.get_date_dict_from_unix_time(start + PHOENIX_UTC_OFFSET)
+					end = Time.get_unix_time_from_datetime_dict(local_date) - PHOENIX_UTC_OFFSET + 86400
+				return {"start": start, "end": end, "label": _format_event_time(start), "end_inferred": not value.has("endDate")}
+		for child in value.values():
+			if child is Array or child is Dictionary:
+				var found := _find_structured_event(child)
+				if not found.is_empty():
+					return found
+	return {}
+
+func _parse_event_timestamp(value: String) -> int:
+	var regex := RegEx.new()
+	regex.compile("^([0-9]{4})-([0-9]{2})-([0-9]{2})(?:[T ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\\.[0-9]+)?)?)?(Z|[+-][0-9]{2}:?[0-9]{2})?$")
+	var found := regex.search(value.strip_edges())
+	if found == null:
+		return 0
+	var date := {"year": int(found.get_string(1)), "month": int(found.get_string(2)), "day": int(found.get_string(3)), "hour": int(found.get_string(4)), "minute": int(found.get_string(5)), "second": int(found.get_string(6))}
+	if int(date["month"]) < 1 or int(date["month"]) > 12 or int(date["day"]) < 1 or int(date["day"]) > 31 or int(date["hour"]) > 23 or int(date["minute"]) > 59:
+		return 0
+	var offset := PHOENIX_UTC_OFFSET
+	var zone := found.get_string(7)
+	if zone == "Z":
+		offset = 0
+	elif not zone.is_empty():
+		var compact := zone.replace(":", "")
+		offset = (int(compact.substr(1, 2)) * 3600 + int(compact.substr(3, 2)) * 60) * (-1 if zone.begins_with("-") else 1)
+	return Time.get_unix_time_from_datetime_dict(date) - offset
+
+func _format_event_time(start: int) -> String:
+	var date := Time.get_datetime_dict_from_unix_time(start + PHOENIX_UTC_OFFSET)
+	var months := ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+	var hour := int(date["hour"])
+	return "%s %d, %d · %d:%02d %s" % [months[int(date["month"]) - 1], int(date["day"]), int(date["year"]), 12 if hour % 12 == 0 else hour % 12, int(date["minute"]), "PM" if hour >= 12 else "AM"]
+
+func _event_is_upcoming(record: Dictionary, now: int) -> bool:
+	var metadata: Dictionary = event_metadata.get(str(record.get("link", "")), {})
+	return not metadata.is_empty() and int(metadata.get("end", 0)) > now
+
+func _check_event_expiry() -> void:
+	var signature := ""
+	var now := int(Time.get_unix_time_from_system())
+	for record in events_data:
+		if record is Dictionary:
+			var url := str(record.get("link", ""))
+			signature += url + str(_event_is_upcoming(record, now)) + str(event_metadata.get(url, {})) + ";"
+	signature += str(event_detail_active.size()) + events_last_error
+	if signature != events_visible_signature:
+		events_visible_signature = signature
+		_refresh_events_view()
+
+func _refresh_events_view() -> void:
+	if is_instance_valid(title_label) and title_label.text == "Events":
+		var old_scroll := main_scroll.scroll_vertical
+		show_events(false)
+		_restore_event_scroll.call_deferred(old_scroll)
+
+func _restore_event_scroll(position_y: int) -> void:
+	if is_instance_valid(title_label) and title_label.text == "Events":
+		main_scroll.scroll_vertical = position_y
+
+func show_events(refresh: bool = true) -> void:
+	_clear("Events")
+	_add_page_header("Events", "Good people. Good times. Real connection.", "events", "")
+	if refresh:
+		_refresh_events()
+	var upcoming: Array = []
+	var unknown: Array = []
+	var now := int(Time.get_unix_time_from_system())
+	for record in events_data:
+		if not record is Dictionary or record.has("local_image"):
+			continue
+		var url := str(record.get("link", ""))
+		if _event_is_upcoming(record, now):
+			upcoming.append(record)
+		elif not event_metadata.has(url):
+			unknown.append(record)
+	upcoming.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		return int(event_metadata.get(str(a.get("link", "")), {}).get("start", 0)) < int(event_metadata.get(str(b.get("link", "")), {}).get("start", 0))
+	)
+	content.add_child(_ui_label("Upcoming at The Spot", 20, TEXT))
+	if upcoming.is_empty():
+		var message := "Checking event dates..." if events_refreshing or not event_detail_active.is_empty() else "No upcoming events are currently listed."
+		content.add_child(_ui_label(message, 14, MUTED))
+	for record in upcoming:
+		_add_live_event_card(record, true)
+	if not unknown.is_empty() and event_detail_active.is_empty() and not events_refreshing:
+		content.add_child(_ui_label("Date to be confirmed", 18, TEXT))
+		for record in unknown:
+			_add_live_event_card(record, false)
+	if not events_last_error.is_empty():
+		content.add_child(_ui_label(events_last_error, 13, MUTED))
+	content.add_child(_ui_action("Refresh Events", _refresh_events.bind(true)))
+
+func _add_live_event_card(record: Dictionary, confirmed: bool) -> void:
+	var title_data = record.get("title", {})
+	var title := _decode_text(str(title_data.get("rendered", "Event"))) if title_data is Dictionary else "Event"
+	var url := str(record.get("link", ""))
+	var panel := PanelContainer.new()
+	panel.add_theme_stylebox_override("panel", _ui_style(CARD, 12, 1, 14))
+	content.add_child(panel)
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 10)
+	panel.add_child(box)
+	var embedded = record.get("_embedded", {})
+	if embedded is Dictionary:
+		var media = embedded.get("wp:featuredmedia", [])
+		if media is Array and not media.is_empty() and media[0] is Dictionary:
+			var image_url := str(media[0].get("source_url", ""))
+			if not image_url.is_empty():
+				var image := TextureRect.new()
+				image.custom_minimum_size.y = 245
+				image.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				image.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+				image.set_meta("event_poster", true)
+				image.resized.connect(_fit_event_poster.bind(image))
+				image.stretch_mode = TextureRect.STRETCH_SCALE
+				image.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
+				box.add_child(image)
+				_load_product_image(image_url, image)
+	box.add_child(_ui_label(title, 21, TEXT))
+	var dates: Dictionary = event_metadata.get(url, {})
+	box.add_child(_ui_label(str(dates.get("label", "Date to be confirmed")), 14, GOLD))
+	if not confirmed:
+		box.add_child(_ui_label("Check the website or contact The Spot to confirm this event's date.", 13, MUTED))
+	if not url.is_empty():
+		box.add_child(_ui_action("View Event   ›", _open_more_link.bind(url)))
+
+func _fit_event_poster(poster: TextureRect) -> void:
+	if is_instance_valid(poster) and poster.texture != null and poster.size.x > 0:
+		var dimensions := poster.texture.get_size()
+		if dimensions.x > 0:
+			var desired_height := ceilf(poster.size.x * dimensions.y / dimensions.x)
+			if absf(poster.custom_minimum_size.y - desired_height) > 0.5:
+				poster.custom_minimum_size.y = desired_height
+
+func _configure_scroll_node(node: Node) -> void:
+	if is_instance_valid(main_scroll) and main_scroll.is_ancestor_of(node) and node is Control:
+		if node is Label or node is TextureRect or node is ColorRect:
+			node.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		else:
+			node.mouse_filter = Control.MOUSE_FILTER_PASS
+		if node is BaseButton:
+			node.mouse_force_pass_scroll_events = true
+
+
+func _configure_scroll_branch(node: Node) -> void:
+	_configure_scroll_node(node)
+	for child in node.get_children():
+		_configure_scroll_branch(child)
+
+
+func _input(event: InputEvent) -> void:
+	if not is_instance_valid(main_scroll) or not main_scroll.visible:
+		return
+	# Leave the opening screen and modal popups to their own controls.
+	if get_node_or_null("OpeningSplash") != null:
+		return
+	if event is InputEventScreenTouch:
+		if event.pressed:
+			touch_scroll_velocity = 0.0
+			touch_scroll_tracking = main_scroll.get_global_rect().has_point(event.position)
+			touch_scroll_dragging = false
+			touch_scroll_index = event.index if touch_scroll_tracking else -1
+			touch_scroll_start_y = event.position.y
+			touch_scroll_start_value = main_scroll.scroll_vertical
+			touch_scroll_pressed_button = null
+			touch_scroll_button_disabled_by_drag = false
+			if touch_scroll_tracking:
+				touch_scroll_pressed_button = _get_scroll_button_at(
+					get_viewport().gui_get_hovered_control()
+				)
+		elif touch_scroll_tracking and event.index == touch_scroll_index:
+			if touch_scroll_dragging:
+				touch_scroll_velocity = clampf(touch_scroll_velocity, -2400.0, 2400.0)
+			else:
+				touch_scroll_velocity = 0.0
+			if touch_scroll_button_disabled_by_drag and is_instance_valid(touch_scroll_pressed_button):
+				call_deferred("_restore_touch_scroll_button", touch_scroll_pressed_button)
+			touch_scroll_tracking = false
+			touch_scroll_dragging = false
+			touch_scroll_index = -1
+			touch_scroll_pressed_button = null
+			touch_scroll_button_disabled_by_drag = false
+	elif event is InputEventScreenDrag and touch_scroll_tracking and event.index == touch_scroll_index:
+		var drag_distance: float = touch_scroll_start_y - event.position.y
+		if not touch_scroll_dragging and absf(drag_distance) >= main_scroll.scroll_deadzone:
+			touch_scroll_dragging = true
+			if is_instance_valid(touch_scroll_pressed_button) and not touch_scroll_pressed_button.disabled:
+				touch_scroll_pressed_button.disabled = true
+				touch_scroll_button_disabled_by_drag = true
+		if touch_scroll_dragging:
+			var input_velocity: float = -event.velocity.y
+			if absf(input_velocity) < 1.0:
+				input_velocity = -event.relative.y / maxf(get_process_delta_time(), 1.0 / 120.0)
+			touch_scroll_velocity = clampf(input_velocity, -2400.0, 2400.0)
+			var bar := main_scroll.get_v_scroll_bar()
+			var max_value := maxf(bar.min_value, bar.max_value - bar.page)
+			bar.value = clampf(touch_scroll_start_value + drag_distance, bar.min_value, max_value)
+			get_viewport().set_input_as_handled()
+
+
+func _process(delta: float) -> void:
+	if touch_scroll_tracking or absf(touch_scroll_velocity) < 18.0:
+		if absf(touch_scroll_velocity) < 18.0:
+			touch_scroll_velocity = 0.0
+		return
+	if not is_instance_valid(main_scroll) or not main_scroll.visible:
+		touch_scroll_velocity = 0.0
+		return
+	var bar := main_scroll.get_v_scroll_bar()
+	var max_value := maxf(bar.min_value, bar.max_value - bar.page)
+	var before := bar.value
+	bar.value = clampf(before + touch_scroll_velocity * delta, bar.min_value, max_value)
+	if is_equal_approx(before, bar.value):
+		touch_scroll_velocity = 0.0
+	else:
+		touch_scroll_velocity *= exp(-7.0 * delta)
+
+
+func _get_scroll_button_at(control: Control) -> BaseButton:
+	var current: Node = control
+	while current != null and current != main_scroll:
+		if current is BaseButton:
+			return current
+		current = current.get_parent()
+	return null
+
+
+func _restore_touch_scroll_button(button: BaseButton) -> void:
+	if is_instance_valid(button):
+		button.disabled = false
