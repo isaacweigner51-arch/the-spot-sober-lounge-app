@@ -1,0 +1,10 @@
+[config]
+name="SpotCalendar"
+binary="SpotCalendar.xcframework"
+initialization="init_spot_calendar"
+deinitialization="deinit_spot_calendar"
+[dependencies]
+linked=[]
+embedded=[]
+system=["Foundation.framework", "UIKit.framework", "EventKit.framework", "EventKitUI.framework", "UserNotifications.framework"]
+linker_flags=["-ObjC"]
