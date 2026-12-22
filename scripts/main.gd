@@ -37,10 +37,17 @@ var nav: HBoxContainer
 var nav_button_group := ButtonGroup.new()
 var overscroll_offset := 0.0
 var main_scroll: ScrollContainer
+var _spot_page_tween: Tween
+var _spot_page_name := ""
+var _spot_page_tab := ""
+const SPOT_NAV_ORDER := ["Home", "Meetings", "My Spot", "Events", "More"]
 var events_request: HTTPRequest
 var events_data: Array = []
 var event_schedule_cache: Dictionary = {}
 var event_metadata: Dictionary = {}
+const SpotWebsiteEvents = preload("res://scripts/spot_website_events.gd")
+var website_events: Array = []
+var website_events_request: HTTPRequest
 var event_detail_queue: Array = []
 var event_detail_active: Dictionary = {}
 var events_feed_pending: Array = []
@@ -49,6 +56,34 @@ var events_refreshing := false
 var events_last_refresh_ticks := -1
 var events_last_error := ""
 var events_visible_signature := ""
+var _spot_website_events_loading := false
+var _spot_website_events_error := ""
+var _spot_event_query := ""
+var _spot_event_range := "All upcoming"
+var _spot_event_results: VBoxContainer
+var _spot_event_status: Label
+var _spot_event_saved_button: Button
+var _spot_event_search_timer: Timer
+var _spot_event_render_signature := ""
+var _spot_home_event_box: VBoxContainer
+var _spot_home_event_signature := ""
+var _spot_home_meetings_box: VBoxContainer
+var _spot_home_meetings_signature := ""
+var _spot_meetings_loading := false
+var _spot_meetings_error := ""
+var _spot_meetings_status: Label
+var _spot_meeting_cache_caption: Label
+var _spot_meeting_filter_panel: PanelContainer
+var _spot_meeting_filter_button: Button
+var _spot_meeting_day_picker: OptionButton
+var _spot_meeting_today_button: Button
+var _spot_meeting_week_button: Button
+var _spot_meeting_filters_open := false
+var _spot_event_origin := "Events"
+var _spot_event_return_scroll := 0
+var _spot_meeting_return_scroll := 0
+var _spot_reduce_motion := false
+var _spot_page_build_serial := 0
 var meetings_last_updated := ""
 var shell_safe_root: MarginContainer
 var shell_bottom_fill: Panel
@@ -126,11 +161,22 @@ var stories_safety_action := ""
 var stories_safety_record: Dictionary = {}
 var event_details_record: Dictionary = {}
 var _spot_push := preload("res://scripts/spot_push.gd").new()
+const SpotRecoveryTools = preload("res://scripts/spot_recovery_tools.gd")
+var _spot_tools := SpotRecoveryTools.new()
+var _spot_log_week := ""
+var _spot_log_notice := ""
+var _spot_contact_notice := ""
+var _spot_log_form_origin := "Meeting Log"
+var _spot_log_form_scroll := 0
+var _spot_log_form_meeting: Dictionary = {}
+var _spot_log_form_entry: Dictionary = {}
+
 
 func _ready() -> void:
 	add_child(_spot_push)
-	selected_meeting_day = "Any day"
+	selected_meeting_day = WEEKDAYS[int(_phoenix_date().weekday)]
 	_load_personal_data()
+	_spot_tools.load_data()
 	_spot_community_start()
 	shop_request = HTTPRequest.new()
 	add_child(shop_request)
@@ -140,12 +186,19 @@ func _ready() -> void:
 	events_request.timeout = 15.0
 	add_child(events_request)
 	events_request.request_completed.connect(_on_events_request_completed)
+	website_events_request = HTTPRequest.new()
+	website_events_request.timeout = 15.0
+	website_events_request.body_size_limit = 2 * 1024 * 1024
+	add_child(website_events_request)
+	website_events_request.request_completed.connect(_on_website_events_received)
+
 
 	membership_request = HTTPRequest.new()
 	add_child(membership_request)
 	membership_request.request_completed.connect(_on_membership_request_completed)
 
 	meetings_request = HTTPRequest.new()
+	meetings_request.timeout = 15.0
 	add_child(meetings_request)
 	meetings_request.request_completed.connect(_on_meetings_request_completed)
 
@@ -155,13 +208,14 @@ func _ready() -> void:
 	update_request.request_completed.connect(_on_update_request_completed)
 
 	_load_cached_live_data()
+	_load_event_metadata()
+	_load_website_events_cache()
+	_spot_meetings_loading = true
 	_build_shell()
 	_setup_background_music()
 	show_home()
 	_show_opening_screen()
-	meetings_request.request(MEETINGS_API_URL)
-
-	_load_event_metadata()
+	_spot_refresh_meetings()
 	_refresh_events(true)
 	var refresh_timer := Timer.new()
 	refresh_timer.wait_time = EVENT_REFRESH_SECONDS
@@ -791,21 +845,30 @@ func _build_shell() -> void:
 	root.add_child(title_label)
 	title_label.visible = false
 
+	# Keep the navigation and background still while the page content moves.
+	var page_frame := Control.new()
+	page_frame.name = "PageMotionFrame"
+	page_frame.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	page_frame.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	page_frame.mouse_filter = Control.MOUSE_FILTER_PASS
+	page_frame.clip_contents = true
+	root.add_child(page_frame)
+
 	var scroll := ScrollContainer.new()
 	main_scroll = scroll
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_SHOW_NEVER
 	scroll.scroll_deadzone = 12
-	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	root.add_child(scroll)
+	page_frame.add_child(scroll)
+	scroll.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 
 	content = VBoxContainer.new()
 	content.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	content.add_theme_constant_override("separation", 10)
+	content.add_theme_constant_override("separation", 12)
 	shell_margin = MarginContainer.new()
 	shell_margin.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	shell_margin.add_theme_constant_override("margin_top", 12)
-	shell_margin.add_theme_constant_override("margin_bottom", 18)
+	shell_margin.add_theme_constant_override("margin_top", 14)
+	shell_margin.add_theme_constant_override("margin_bottom", 20)
 	shell_margin.add_child(content)
 	scroll.add_child(shell_margin)
 	_update_content_width()
@@ -864,6 +927,14 @@ func _nav_button(label: String, action: Callable) -> void:
 	nav.add_child(button)
 
 func _clear(page_title: String) -> void:
+	_spot_page_build_serial += 1
+	var next_tab := _spot_navigation_tab(page_title)
+	var changed := page_title != _spot_page_name or next_tab != _spot_page_tab
+	if changed:
+		_spot_reset_page_scroll()
+		_spot_transition_page(page_title, next_tab)
+	_spot_page_name = page_title
+	_spot_page_tab = next_tab
 	_cancel_product_images()
 	title_label.text = page_title
 	title_label.visible = false
@@ -873,6 +944,40 @@ func _clear(page_title: String) -> void:
 	main_scroll.scroll_vertical = 0
 	bg.modulate = Color.WHITE
 	_sync_navigation(page_title)
+
+func _spot_reset_page_scroll() -> void:
+	touch_scroll_velocity = 0.0
+	touch_scroll_tracking = false
+	touch_scroll_dragging = false
+	touch_scroll_index = -1
+	if is_instance_valid(touch_scroll_pressed_button) and touch_scroll_button_disabled_by_drag:
+		_restore_touch_scroll_button(touch_scroll_pressed_button)
+	touch_scroll_pressed_button = null
+	touch_scroll_button_disabled_by_drag = false
+
+func _spot_transition_page(next_page: String, next_tab: String) -> void:
+	# Repeated taps can interrupt this tween; never queue page changes or lock input.
+	if _spot_page_tween != null and _spot_page_tween.is_valid():
+		_spot_page_tween.kill()
+	main_scroll.position.x = 0.0
+	main_scroll.modulate = Color.WHITE
+	if _spot_page_name.is_empty() or _spot_reduce_motion:
+		return
+	var previous_index := SPOT_NAV_ORDER.find(_spot_page_tab)
+	var next_index := SPOT_NAV_ORDER.find(next_tab)
+	var direction := 1.0
+	if previous_index != next_index:
+		direction = 1.0 if next_index > previous_index else -1.0
+	elif next_page == next_tab or next_page == "Welcome Home":
+		direction = -1.0
+	elif _spot_page_name in ["Event Details", "Meeting Details", "Testimonial"]:
+		direction = -1.0
+	main_scroll.position.x = 16.0 * direction
+	main_scroll.modulate.a = 0.78
+	_spot_page_tween = main_scroll.create_tween()
+	_spot_page_tween.set_parallel(true).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+	_spot_page_tween.tween_property(main_scroll, "position:x", 0.0, 0.23)
+	_spot_page_tween.tween_property(main_scroll, "modulate:a", 1.0, 0.20)
 
 func _add_page_header(page_title: String, subtitle_text: String, icon_name: String, _badge_text: String) -> void:
 	var panel := PanelContainer.new()
@@ -906,6 +1011,10 @@ func _animate_section(panel: Control) -> void:
 	await get_tree().process_frame
 
 	if not is_instance_valid(panel) or not panel.is_inside_tree():
+		return
+	if _spot_reduce_motion:
+		panel.modulate.a = 1.0
+		panel.scale = Vector2.ONE
 		return
 
 	panel.pivot_offset = panel.size / 2.0
@@ -1318,11 +1427,19 @@ func show_home() -> void:
 	more_feature_body.add_theme_constant_override("line_spacing", 2)
 
 	more_feature.reparent(brand_box)
+	var quick := HBoxContainer.new()
+	quick.add_theme_constant_override("separation", 8)
+	content.add_child(quick)
+	quick.add_child(_ui_action("Today's Meetings", _spot_open_today))
+	quick.add_child(_ui_action("Explore Events", show_events))
 	_add_personal_home_card()
 	var date := _phoenix_date()
 	var days := ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 	var today: String = days[int(date["weekday"])]
 	_build_today_at_spot_card(today)
+	_spot_home_event_box = _ui_text_card("Next at The Spot", "")
+	_spot_home_event_signature = ""
+	_spot_update_home_event()
 	var visit := _ui_text_card("Visit The Spot", "4220 W Northern Ave\nSuite 111 · Phoenix, Arizona")
 	_add_visit_photo(visit)
 	visit.add_child(_ui_action("Get Directions   ›", _show_map_choice))
@@ -1357,25 +1474,133 @@ func show_home() -> void:
 
 	_ui_text_card("Recovery Thought", recovery_thoughts[thought_index])
 
-func _build_today_at_spot_card(today: String) -> void:
+func _build_today_at_spot_card(_today: String) -> void:
 	var panel := PanelContainer.new()
 	panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	panel.add_theme_stylebox_override("panel", _ui_style(Color("#21050B"), 12, 1, 12))
 	content.add_child(panel)
-	var box := VBoxContainer.new()
-	box.add_theme_constant_override("separation", 10)
-	panel.add_child(box)
-	box.add_child(_ui_label("Today at The Spot", 20, TEXT))
-	if meetings_data.is_empty():
-		box.add_child(_ui_label("Loading today's meetings...", 14, MUTED))
+	_spot_home_meetings_box = VBoxContainer.new()
+	_spot_home_meetings_box.add_theme_constant_override("separation", 10)
+	panel.add_child(_spot_home_meetings_box)
+	_spot_home_meetings_signature = ""
+	_spot_update_home_meetings()
+
+func _spot_open_today() -> void:
+	_spot_meeting_filters_open = false
+	selected_meeting_day = WEEKDAYS[int(_phoenix_date().weekday)]
+	meeting_query = ""
+	meeting_fellowship = "All fellowships"
+	meeting_time_filter = "Any time"
+	meeting_format_filter = "Any format"
+	show_meetings()
+
+func _spot_update_home_meetings() -> void:
+	if not is_instance_valid(title_label) or title_label.text != "Welcome Home" or not is_instance_valid(_spot_home_meetings_box):
 		return
-	var found := 0
+	var now := int(Time.get_unix_time_from_system())
+	var date := Time.get_datetime_dict_from_unix_time(now + PHOENIX_UTC_OFFSET)
+	var today: String = WEEKDAYS[int(date.weekday)]
+	var records: Array = []
 	for meeting in meetings_data:
 		if meeting is Dictionary and str(meeting.get("day", "")) == today:
-			box.add_child(_ui_meeting_row(meeting, true))
-			found += 1
-	if found == 0:
-		box.add_child(_ui_label("No meetings scheduled today.", 14, MUTED))
+			records.append(meeting)
+	records.sort_custom(func(a: Dictionary, b: Dictionary): return _meeting_minutes(a) < _meeting_minutes(b))
+	var next: Dictionary = {}
+	var minutes_now := int(date.hour) * 60 + int(date.minute)
+	for meeting in records:
+		if _meeting_minutes(meeting) >= minutes_now:
+			next = meeting
+			break
+	var signature := JSON.stringify([today, date.day, records, next, _spot_meetings_loading, _spot_meetings_error])
+	if signature == _spot_home_meetings_signature:
+		return
+	_spot_home_meetings_signature = signature
+	var box := _spot_home_meetings_box
+	_spot_clear_children(box)
+	box.add_child(_ui_label("Today at The Spot", 20, TEXT))
+	box.add_child(_ui_label(today + " · " + _spot_short_date(now) + " · Phoenix time", 13, GOLD))
+	if records.is_empty():
+		var message := "Loading today's schedule…" if _spot_meetings_loading else ("Meeting schedule unavailable. Try refreshing." if not _spot_meetings_error.is_empty() and meetings_data.is_empty() else "No meetings scheduled today.")
+		box.add_child(_ui_label(message, 14, MUTED))
+	elif not next.is_empty():
+		box.add_child(_ui_label("Next scheduled today", 13, GOLD))
+		box.add_child(_ui_meeting_row(next, false))
+		box.add_child(_ui_action("Meeting Details   ›", show_meeting_details.bind(next, "home")))
+		if records.size() > 1:
+			box.add_child(_ui_label("Other meetings today", 13, MUTED))
+			for meeting in records:
+				if meeting != next:
+					box.add_child(_ui_meeting_row(meeting, false))
+	else:
+		box.add_child(_ui_label("Today's listed start times have passed.", 14, MUTED))
+		for meeting in records:
+			box.add_child(_ui_meeting_row(meeting, false))
+	box.add_child(_ui_action("View Today's Schedule   ›", _spot_open_today))
+
+func _spot_update_home_event() -> void:
+	if not is_instance_valid(title_label) or title_label.text != "Welcome Home" or not is_instance_valid(_spot_home_event_box):
+		return
+	var now := int(Time.get_unix_time_from_system())
+	var records := _spot_upcoming_events(now)
+	var record: Dictionary = records[0] if not records.is_empty() else {}
+	var dates: Dictionary = event_metadata.get(str(record.get("link", "")), {})
+	var signature := JSON.stringify([record, dates, _spot_events_pending(), _spot_event_warning()])
+	if signature == _spot_home_event_signature:
+		return
+	_spot_home_event_signature = signature
+	var box := _spot_home_event_box
+	_spot_clear_children(box)
+	box.add_child(_ui_label("Next at The Spot", 20, TEXT))
+	if not record.is_empty():
+		box.add_child(_spot_event_preview(record, dates))
+		if int(dates.get("start", 0)) < now:
+			box.add_child(_ui_label("Published start time has passed. Check the event details.", 12, MUTED))
+		box.add_child(_ui_action("Event Details   ›", show_event_details.bind(record)))
+	else:
+		var message := "Checking upcoming gatherings…" if _spot_events_pending() else ("Event listings could not be refreshed." if not _spot_event_warning().is_empty() else "New gatherings will appear as they're posted.")
+		box.add_child(_ui_label(message, 14, MUTED))
+	box.add_child(_ui_action("Explore All Events   ›", show_events))
+
+func _spot_event_preview(record: Dictionary, dates: Dictionary) -> HBoxContainer:
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 12)
+	var start := int(dates.get("start", 0))
+	if start > 0:
+		var date := Time.get_datetime_dict_from_unix_time(start + PHOENIX_UTC_OFFSET)
+		var badge := PanelContainer.new()
+		badge.custom_minimum_size = Vector2(64, 70)
+		badge.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		badge.add_theme_stylebox_override("panel", _ui_style(Color("#C5A25B"), 9, 0, 7))
+		var stamp := VBoxContainer.new()
+		stamp.alignment = BoxContainer.ALIGNMENT_CENTER
+		stamp.add_theme_constant_override("separation", 1)
+		badge.add_child(stamp)
+		var month := _ui_label(_spot_month_name(int(date.month)).substr(0, 3).to_upper(), 12, Color("#260A10"))
+		month.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		stamp.add_child(month)
+		var day := _ui_label(str(date.day), 25, Color("#260A10"))
+		day.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		stamp.add_child(day)
+		row.add_child(badge)
+	var words := VBoxContainer.new()
+	words.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	words.alignment = BoxContainer.ALIGNMENT_CENTER
+	row.add_child(words)
+	words.add_child(_ui_label(_spot_event_title(record), 18, TEXT))
+	words.add_child(_ui_label(str(dates.get("label", "Date to be confirmed")), 13, GOLD))
+	return row
+
+func _spot_short_date(stamp: int) -> String:
+	var date := Time.get_datetime_dict_from_unix_time(stamp + PHOENIX_UTC_OFFSET)
+	return _spot_month_name(int(date.month)).substr(0, 3) + " " + str(date.day)
+
+func _spot_month_name(month: int) -> String:
+	return ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"][clampi(month - 1, 0, 11)]
+
+func _spot_clear_children(parent: Node) -> void:
+	for child in parent.get_children():
+		parent.remove_child(child)
+		child.queue_free()
 
 func _animate_home_logo(logo: TextureRect) -> void:
 	if not is_instance_valid(logo):
@@ -1460,12 +1685,20 @@ func _open_today_meetings(day_name: String) -> void:
 
 func show_meetings() -> void:
 	_clear("Meetings")
-	_add_page_header("Meetings", "Find your people. Keep showing up.", "meetings", "")
-	preload("res://scripts/spot_flyers.gd").add_to(content, "meetings")
+	if not selected_meeting_day in ["Any day"] + WEEKDAYS:
+		selected_meeting_day = WEEKDAYS[int(_phoenix_date().weekday)]
+	_add_page_header("Meetings", "Find a meeting at The Spot.", "meetings", "")
 	_add_meeting_filters()
+	_spot_meetings_status = _ui_label("", 12, MUTED)
+	content.add_child(_spot_meetings_status)
 	meeting_results = VBoxContainer.new()
-	meeting_results.add_theme_constant_override("separation", 10)
+	meeting_results.add_theme_constant_override("separation", 8)
 	content.add_child(meeting_results)
+	_spot_meeting_cache_caption = _ui_label(_offline_schedule_caption(), 12, MUTED)
+	content.add_child(_spot_meeting_cache_caption)
+	# The searchable schedule always comes before the printed flyer.
+	preload("res://scripts/spot_flyers.gd").add_to(content, "meetings")
+	_spot_update_meeting_status()
 	_update_meeting_results()
 
 func show_vip() -> void:
@@ -1769,13 +2002,28 @@ func show_more() -> void:
 	var settings := _more_group("APP SETTINGS")
 	_add_anniversary_toggle(settings)
 	_add_background_music_control()
-	_spot_push.add_controls(content)
 	var music_control := content.get_child(content.get_child_count() - 1)
 	music_control.reparent(settings)
+	_add_setting_toggle(settings, "Reduce navigation motion", _spot_reduce_motion, _spot_set_reduced_motion)
+	var push_start := settings.get_child_count()
+	_spot_push.add_controls(settings)
+	for index in range(push_start, settings.get_child_count()):
+		var control := settings.get_child(index)
+		if control is Label:
+			control.add_theme_color_override("font_color", MUTED)
+		elif control is Button:
+			control.add_theme_stylebox_override("normal", _ui_style(Color("#5B0715"), 9, 1, 8))
+			control.add_theme_color_override("font_color", GOLD)
+			control.add_theme_font_size_override("font_size", 14)
+			control.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	settings.add_child(_more_action_button("i", "Privacy Policy", "", _open_more_link.bind("https://isaacweigner51-arch.github.io/the-spot-sober-lounge-app/docs/index.html")))
 	settings.add_child(_more_action_button("↻", "Check for Updates", "", _check_for_app_update.bind(true)))
 	var version := ANDROID_VERSION_NAME if OS.get_name() != "iOS" else IOS_VERSION_NAME
 	content.add_child(_ui_label("The Spot Sober Lounge · " + version, 12, MUTED))
+
+func _spot_set_reduced_motion(enabled: bool) -> void:
+	_spot_reduce_motion = enabled
+	_save_personal_data()
 
 func _more_group(group_title: String) -> VBoxContainer:
 	var panel := PanelContainer.new()
@@ -1787,7 +2035,7 @@ func _more_group(group_title: String) -> VBoxContainer:
 	var box := VBoxContainer.new()
 	box.set_meta("spot_scroll_decoration", true)
 	box.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	box.add_theme_constant_override("separation", 8)
+	box.add_theme_constant_override("separation", 9)
 	panel.add_child(box)
 	box.add_child(_ui_label(group_title, 14, GOLD))
 	var divider := ColorRect.new()
@@ -2444,13 +2692,13 @@ func _on_shop_request_completed(
 
 	print("SHOP PRODUCTS LOADED: ", shop_products.size())
 		
-func _load_product_image(url: String, target: TextureRect) -> void:
+func _load_product_image(url: String, target: TextureRect, alternatives: Array[String] = []) -> void:
 	if not is_instance_valid(target) or url.is_empty():
 		return
 	# Each target has a revision, so a slower photo cannot overwrite a new selection.
 	var revision := int(target.get_meta("image_revision", 0)) + 1
 	target.set_meta("image_revision", revision)
-	product_image_queue.append({"url": url, "target": weakref(target), "revision": revision})
+	product_image_queue.append({"url": url, "target": weakref(target), "revision": revision, "alternatives": alternatives.duplicate()})
 	if not is_instance_valid(product_image_timer):
 		product_image_timer = Timer.new()
 		product_image_timer.wait_time = 0.10
@@ -2471,6 +2719,33 @@ func _cancel_product_images() -> void:
 		product_image_timer.stop()
 
 
+func _image_target_is_current(target: Variant, record: Dictionary) -> bool:
+	return is_instance_valid(target) and target.is_inside_tree() and not target.is_queued_for_deletion() and int(target.get_meta("image_revision", 0)) == int(record["revision"])
+
+
+func _retry_image_or_finish(record: Dictionary, retry_network: bool = false) -> void:
+	var target: Variant = record["target"].get_ref()
+	if not _image_target_is_current(target, record):
+		return
+	record.erase("request")
+	record.erase("from_cache")
+	if retry_network:
+		# Corrupt cached bytes are never allowed to prevent a new download.
+		record["skip_cache"] = true
+		product_image_queue.push_front(record)
+		return
+	var alternatives: Array = record.get("alternatives", [])
+	if not alternatives.is_empty():
+		record["url"] = str(alternatives.pop_front())
+		record["alternatives"] = alternatives
+		record.erase("skip_cache")
+		record.erase("cache_path")
+		product_image_queue.push_front(record)
+		return
+	if target.has_meta("event_poster"):
+		_set_event_flyer_status(target, false)
+
+
 func _pump_product_images() -> void:
 	_spot_finish_image_decode()
 	if _spot_decode_thread != null:
@@ -2483,15 +2758,20 @@ func _pump_product_images() -> void:
 	if not product_image_active.is_empty():
 		return
 	var record: Dictionary = product_image_queue.pop_front()
-	var target = record["target"].get_ref()
-	if not is_instance_valid(target) or int(target.get_meta("image_revision", 0)) != int(record["revision"]):
+	var target: Variant = record["target"].get_ref()
+	if not _image_target_is_current(target, record):
 		return
 	var url: String = record["url"]
-	var cache_path := "user://shop_image_" + str(url.hash()) + ".cache"
-	if FileAccess.file_exists(cache_path):
+	# Version event artwork independently of historical Shop caches. This also
+	# avoids reusing an invalid response from the previous event-image build.
+	var cache_path := "user://event_flyer_v2_" + url.sha256_text() + ".cache" if target.has_meta("event_poster") else "user://shop_image_" + str(url.hash()) + ".cache"
+	record["cache_path"] = cache_path
+	record["from_cache"] = false
+	if not bool(record.get("skip_cache", false)) and FileAccess.file_exists(cache_path):
 		var cached := FileAccess.open(cache_path, FileAccess.READ)
-		if cached != null and cached.get_length() <= 8 * 1024 * 1024:
-			_apply_product_image_bytes(cached.get_buffer(cached.get_length()), target)
+		if cached != null and cached.get_length() > 0 and cached.get_length() <= 8 * 1024 * 1024:
+			record["from_cache"] = true
+			_apply_product_image_bytes(cached.get_buffer(cached.get_length()), target, record)
 			return
 	var request := HTTPRequest.new()
 	request.use_threads = true
@@ -2500,12 +2780,12 @@ func _pump_product_images() -> void:
 	add_child(request)
 	var request_id := request.get_instance_id()
 	record["request"] = request
-	record["cache_path"] = cache_path
 	product_image_active[request_id] = record
 	request.request_completed.connect(_on_product_image_loaded.bind(request_id))
 	if request.request(url) != OK:
 		product_image_active.erase(request_id)
 		request.queue_free()
+		_retry_image_or_finish(record)
 
 
 func _on_product_image_loaded(result: int, response_code: int, _headers: PackedStringArray, body: PackedByteArray, request_id: int) -> void:
@@ -2515,27 +2795,36 @@ func _on_product_image_loaded(result: int, response_code: int, _headers: PackedS
 	product_image_active.erase(request_id)
 	var request: HTTPRequest = record["request"]
 	request.queue_free()
-	var target = record["target"].get_ref()
-	if not is_instance_valid(target) or int(target.get_meta("image_revision", 0)) != int(record["revision"]):
+	record.erase("request")
+	var target: Variant = record["target"].get_ref()
+	if not _image_target_is_current(target, record):
 		return
 	if result == HTTPRequest.RESULT_SUCCESS and response_code >= 200 and response_code < 300:
-		var file := FileAccess.open(str(record["cache_path"]), FileAccess.WRITE)
-		if file != null:
-			file.store_buffer(body)
-		_apply_product_image_bytes(body, target)
+		# Validate in the existing worker before committing bytes to disk.
+		_apply_product_image_bytes(body, target, record)
+	else:
+		_retry_image_or_finish(record)
 
 
-func _apply_product_image_bytes(body: PackedByteArray, target: TextureRect) -> void:
-	if not is_instance_valid(target) or body.is_empty() or body.size() > 8 * 1024 * 1024 or _spot_decode_thread != null:
+func _apply_product_image_bytes(body: PackedByteArray, target: TextureRect, record: Dictionary) -> void:
+	if not _image_target_is_current(target, record):
+		return
+	if body.is_empty() or body.size() > 8 * 1024 * 1024 or _spot_decode_thread != null:
+		_retry_image_or_finish(record, bool(record.get("from_cache", false)))
 		return
 	_spot_decode_target = weakref(target)
 	_spot_decode_revision = int(target.get_meta("image_revision", 0))
+	_spot_decode_record = record
+	_spot_decode_bytes = body
 	var maximum := 128 if target.has_meta("shop_thumbnail") else 1024
 	_spot_decode_thread = Thread.new()
 	var error := _spot_decode_thread.start(_spot_decode_image.bind(body, maximum), Thread.PRIORITY_LOW)
 	if error != OK:
 		_spot_decode_thread = null
 		_spot_decode_target = null
+		_spot_decode_record = {}
+		_spot_decode_bytes = PackedByteArray()
+		_retry_image_or_finish(record)
 		return
 	if is_instance_valid(product_image_timer):
 		product_image_timer.start()
@@ -2548,11 +2837,44 @@ func _on_membership_request_completed(_result: int, _response_code: int, _header
 	else:
 		print("MEMBERSHIP API ERROR")
 		
+func _spot_refresh_meetings() -> void:
+	if not is_instance_valid(meetings_request):
+		return
+	if meetings_request.get_http_client_status() != HTTPClient.STATUS_DISCONNECTED:
+		return
+	_spot_meetings_loading = true
+	_spot_meetings_error = ""
+	if meetings_request.request(MEETINGS_API_URL) != OK:
+		_spot_meetings_loading = false
+		_spot_meetings_error = "Couldn't refresh meetings. Try again when connected."
+	_spot_update_meeting_status()
+	if meetings_data.is_empty():
+		_update_meeting_results()
+	_spot_update_home_meetings()
+
+func _spot_update_meeting_status() -> void:
+	if is_instance_valid(title_label) and title_label.text == "Meetings" and is_instance_valid(_spot_meetings_status):
+		_spot_meetings_status.text = "Refreshing schedule…" if _spot_meetings_loading else _spot_meetings_error
+		_spot_meetings_status.visible = not _spot_meetings_status.text.is_empty()
+		if is_instance_valid(_spot_meeting_cache_caption):
+			_spot_meeting_cache_caption.text = _offline_schedule_caption()
+
+func _spot_meetings_failed() -> void:
+	_spot_meetings_error = "Couldn't refresh the schedule. Showing saved information where available."
+	_spot_update_meeting_status()
+	_update_meeting_results()
+	_spot_update_home_meetings()
+
 func _on_meetings_request_completed(_result: int, _response_code: int, _headers: PackedStringArray, _body: PackedByteArray) -> void:
+	_spot_meetings_loading = false
+	if _result != HTTPRequest.RESULT_SUCCESS or _response_code < 200 or _response_code >= 300:
+		_spot_meetings_failed()
+		return
 	var data = JSON.parse_string(_body.get_string_from_utf8())
 
 	if data is Array:
 		if data.is_empty() or not data[0] is Dictionary:
+			_spot_meetings_failed()
 			return
 		print("MEETINGS PAGE LOADED: ", data.size())
 		meetings_html = str(data[0].get("content", {}).get("rendered", ""))
@@ -2586,24 +2908,27 @@ func _on_meetings_request_completed(_result: int, _response_code: int, _headers:
 
 		if meetings_data.is_empty():
 			meetings_data = previous_meetings
+			_spot_meetings_failed()
 			return
+		_spot_meetings_error = ""
 		schedule_saved_at = int(Time.get_unix_time_from_system())
 		_save_personal_data()
 		print("MEETING CELLS FOUND: ", meeting_cells.size())
 		print("MEETINGS PARSED: ", meetings_data.size())
 		meetings_last_updated = Time.get_time_string_from_unix_time(int(Time.get_unix_time_from_system()) + PHOENIX_UTC_OFFSET).substr(0, 5)
 		var _cache_file = FileAccess.open("user://meetings_cache.json", FileAccess.WRITE)
-		_cache_file.store_string(JSON.stringify(meetings_data))
-		if title_label.text == "Meetings":
-				show_meetings()
-		elif title_label.text == "Welcome Home":
-				show_home()
+		if _cache_file != null:
+			_cache_file.store_string(JSON.stringify(meetings_data))
+		_spot_update_meeting_status()
+		_update_meeting_results()
+		_spot_update_home_meetings()
 	else:
+		_spot_meetings_failed()
 		print("MEETINGS API ERROR")
 
 func _select_meeting_day(day_name: String) -> void:
 	selected_meeting_day = day_name
-	show_meetings()
+	_update_meeting_results()
 
 func _setup_background_music() -> void:
 	if is_instance_valid(background_music_player):
@@ -3013,6 +3338,7 @@ func _ui_label(value: String, font_size: int, color: Color) -> Label:
 func _ui_action(value: String, action: Callable) -> Button:
 	var button := Button.new()
 	button.text = value
+	button.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	button.custom_minimum_size.y = 46
 	button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	button.mouse_force_pass_scroll_events = true
@@ -3028,7 +3354,7 @@ func _ui_text_card(heading: String, body: String) -> VBoxContainer:
 	panel.add_theme_stylebox_override("panel", _ui_style(CARD, 12, 1, 14))
 	content.add_child(panel)
 	var box := VBoxContainer.new()
-	box.add_theme_constant_override("separation", 6)
+	box.add_theme_constant_override("separation", 8)
 	panel.add_child(box)
 	box.add_child(_ui_label(heading, 20, TEXT))
 	if not body.is_empty():
@@ -3077,18 +3403,26 @@ func _ui_meeting_row(meeting: Dictionary, on_home: bool) -> PanelContainer:
 		info.add_child(_ui_label(" • ".join(details), 13, MUTED))
 	return panel
 
-func _sync_navigation(page: String) -> void:
+func _spot_navigation_tab(page: String) -> String:
 	var selected := "Home" if page == "Welcome Home" else page
 	if page in ["Founders", "About the Founders", "VIP Membership", "ABOUT THE FOUNDERS", "VIP MEMBERSHIP", "Contact & Location"]:
 		selected = "More"
-	if page in ["My Spot", "My Meetings", "My Events", "Recovery Milestones", "My Week at The Spot", "My Reminders"]:
+	if page in ["My Spot", "My Meetings", "My Events", "Recovery Milestones", "My Week at The Spot", "My Reminders", "Meeting Log", "Meeting Goal", "Support Circle", "Edit Support Contact"]:
 		selected = "My Spot"
 	elif page == "Event Details":
-		selected = "Events"
+		selected = "Home" if _spot_event_origin == "Welcome Home" else ("My Spot" if _spot_event_origin in ["My Events", "My Week at The Spot", "My Spot"] else "Events")
 	elif page in ["Community Updates", "Testimonials", "Share Your Story", "Testimonial"]:
 		selected = "More"
 	elif page == "Shop":
 		selected = "More"
+	elif page == "Log Meeting":
+		selected = _spot_navigation_tab("Meeting Details") if _spot_log_form_origin == "Meeting Details" else "My Spot"
+	elif page == "Meeting Details":
+		selected = "Home" if _spot_meeting_origin == "home" else ("My Spot" if _spot_meeting_origin in ["week", "saved", "my_spot"] else "Meetings")
+	return selected
+
+func _sync_navigation(page: String) -> void:
+	var selected := _spot_navigation_tab(page)
 	for button in nav.get_children():
 		if button is Button:
 			var active: bool = str(button.get_meta("page", "")) == selected
@@ -3099,6 +3433,31 @@ func _sync_navigation(page: String) -> void:
 			icon.queue_redraw()
 			var label := stack.get_child(1) as Label
 			label.add_theme_color_override("font_color", GOLD if active else MUTED)
+			_spot_animate_nav_selection(button, stack, active)
+
+func _spot_animate_nav_selection(button: Button, stack: VBoxContainer, active: bool) -> void:
+	var had_state := button.has_meta("spot_nav_active")
+	var was_active := bool(button.get_meta("spot_nav_active", false))
+	button.set_meta("spot_nav_active", active)
+	if had_state and was_active == active:
+		return
+	if button.has_meta("spot_nav_tween"):
+		var old_tween := button.get_meta("spot_nav_tween") as Tween
+		if old_tween != null and old_tween.is_valid():
+			old_tween.kill()
+	stack.scale = Vector2.ONE
+	stack.modulate = Color.WHITE
+	if not had_state or not active or _spot_reduce_motion:
+		return
+	# Animate only the icon/caption, not the button's hit area or gold outline.
+	stack.pivot_offset = stack.size / 2.0
+	stack.scale = Vector2(0.94, 0.94)
+	stack.modulate.a = 0.80
+	var tween := stack.create_tween()
+	button.set_meta("spot_nav_tween", tween)
+	tween.set_parallel(true).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+	tween.tween_property(stack, "scale", Vector2.ONE, 0.20)
+	tween.tween_property(stack, "modulate:a", 1.0, 0.17)
 
 func _update_content_width() -> void:
 	if not is_instance_valid(shell_margin):
@@ -3157,16 +3516,90 @@ func _save_event_metadata() -> void:
 	if file != null:
 		file.store_string(JSON.stringify(event_metadata))
 
+func _set_website_events(records: Array) -> void:
+	var accepted: Array = []
+	for record in records:
+		if not record is Dictionary or not record.get("website_dates") is Dictionary:
+			continue
+		var dates: Dictionary = record["website_dates"]
+		var url := str(record.get("link", ""))
+		if url.is_empty() or int(dates.get("start", 0)) <= 0:
+			continue
+		dates["label"] = _format_event_time(int(dates.start))
+		if not bool(dates.get("end_inferred", false)):
+			dates["label"] += " – " + _format_event_time(int(dates.end))
+		event_metadata[url] = dates
+		accepted.append(record)
+	website_events = accepted
+
+
+func _load_website_events_cache() -> void:
+	var file := FileAccess.open("user://spot_website_events_v2.json", FileAccess.READ)
+	if file == null:
+		return
+	var cached: Variant = JSON.parse_string(file.get_as_text())
+	if cached is Array:
+		_set_website_events(cached)
+
+
+func _on_website_events_received(result: int, code: int, _headers: PackedStringArray, body: PackedByteArray) -> void:
+	_spot_website_events_loading = false
+	_spot_website_events_error = ""
+	if result == HTTPRequest.RESULT_SUCCESS and code == 200:
+		var records := SpotWebsiteEvents.parse(body.get_string_from_utf8())
+		if not records.is_empty():
+			_set_website_events(records)
+			var file := FileAccess.open("user://spot_website_events_v2.json", FileAccess.WRITE)
+			if file != null:
+				file.store_string(JSON.stringify(website_events))
+		else:
+			_spot_website_events_error = "Website event dates could not be verified. Existing listings are retained."
+	else:
+		_spot_website_events_error = "Website events couldn't be refreshed. Existing listings are retained."
+	_refresh_events_view()
+
+func _event_identity(record: Dictionary) -> String:
+	var dates: Dictionary = event_metadata.get(str(record.get("link", "")), {})
+	if dates.is_empty():
+		return ""
+	var title_data: Variant = record.get("title", {})
+	if not title_data is Dictionary:
+		return ""
+	var title := _decode_text(str(title_data.get("rendered", ""))).to_lower()
+	title = RegEx.create_from_string("[^a-z0-9]+").sub(title, "", true)
+	if title.is_empty():
+		return ""
+	return title + "|" + str(floori(float(int(dates.start) + PHOENIX_UTC_OFFSET) / 86400.0))
+
+func _merged_live_events() -> Array:
+	var combined: Array = website_events.duplicate()
+	var seen := {}
+	for record in website_events:
+		var identity := _event_identity(record)
+		if not identity.is_empty():
+			seen[identity] = true
+	for record in events_data:
+		if record is Dictionary and not seen.has(_event_identity(record)):
+			combined.append(record)
+	return combined
+
 func _refresh_events(force: bool = false) -> void:
 	if not is_instance_valid(events_request) or events_refreshing:
 		return
 	if not force and events_last_refresh_ticks >= 0 and Time.get_ticks_msec() - events_last_refresh_ticks < 60000:
 		return
+	if is_instance_valid(website_events_request) and website_events_request.get_http_client_status() == HTTPClient.STATUS_DISCONNECTED:
+		_spot_website_events_error = ""
+		_spot_website_events_loading = website_events_request.request(SpotWebsiteEvents.URL) == OK
+		if not _spot_website_events_loading:
+			_spot_website_events_error = "Website events couldn't be refreshed. Existing listings are retained."
 	events_refreshing = true
 	events_feed_page = 1
 	events_feed_pending.clear()
 	events_last_error = ""
+	_spot_update_event_results()
 	_request_event_feed_page()
+	_spot_update_home_event()
 
 func _request_event_feed_page() -> void:
 	var url := EVENTS_URL + "&page=" + str(events_feed_page) + "&refresh=" + str(Time.get_unix_time_from_system())
@@ -3349,7 +3782,7 @@ func _check_event_expiry() -> void:
 			var old_scroll := main_scroll.scroll_vertical
 			show_my_events()
 			main_scroll.set_deferred("scroll_vertical", old_scroll)
-	for record in events_data:
+	for record in _merged_live_events():
 		if record is Dictionary:
 			var url := str(record.get("link", ""))
 			signature += url + str(_event_is_upcoming(record, now)) + str(event_metadata.get(url, {})) + ";"
@@ -3357,12 +3790,14 @@ func _check_event_expiry() -> void:
 	if signature != events_visible_signature:
 		events_visible_signature = signature
 		_refresh_events_view()
+	_spot_update_home_meetings()
+	_spot_update_home_event()
 
 func _refresh_events_view() -> void:
 	if is_instance_valid(title_label) and title_label.text == "Events":
-		var old_scroll := main_scroll.scroll_vertical
-		show_events(false)
-		_restore_event_scroll.call_deferred(old_scroll)
+		_spot_update_event_results()
+	_spot_update_home_event()
+	_spot_update_home_meetings()
 
 func _restore_event_scroll(position_y: int) -> void:
 	if is_instance_valid(title_label) and title_label.text == "Events":
@@ -3371,72 +3806,211 @@ func _restore_event_scroll(position_y: int) -> void:
 func show_events(refresh: bool = true) -> void:
 	_clear("Events")
 	_add_page_header("Events", "Good people. Good times. Real connection.", "events", "")
+	var controls := _ui_text_card("Find a gathering", "")
+	var search := LineEdit.new()
+	search.placeholder_text = "Search events"
+	search.clear_button_enabled = true
+	search.text = _spot_event_query
+	search.custom_minimum_size.y = 48
+	search.add_theme_stylebox_override("normal", _ui_style(Color("#23080E"), 10, 1, 9))
+	search.add_theme_color_override("font_color", TEXT)
+	controls.add_child(search)
+	search.text_changed.connect(func(value: String):
+		_spot_event_query = value
+		if not is_instance_valid(_spot_event_search_timer):
+			_spot_event_search_timer = Timer.new()
+			_spot_event_search_timer.one_shot = true
+			_spot_event_search_timer.wait_time = 0.18
+			_spot_event_search_timer.timeout.connect(_spot_update_event_results)
+			add_child(_spot_event_search_timer)
+		_spot_event_search_timer.start()
+	)
+	var options := ["All upcoming", "Next 7 days", "This month"]
+	_add_personal_filter(options, _spot_event_range, func(value: String):
+		_spot_event_range = value
+		_spot_update_event_results()
+	, controls)
+	var actions := HBoxContainer.new()
+	actions.add_theme_constant_override("separation", 8)
+	controls.add_child(actions)
+	_spot_event_saved_button = _ui_action("My Saved Events", show_my_events)
+	actions.add_child(_spot_event_saved_button)
+	actions.add_child(_ui_action("Refresh", _refresh_events.bind(true)))
+	_spot_event_status = _ui_label("", 12, MUTED)
+	controls.add_child(_spot_event_status)
+	_spot_event_results = VBoxContainer.new()
+	_spot_event_results.add_theme_constant_override("separation", 12)
+	content.add_child(_spot_event_results)
+	_spot_event_render_signature = ""
+	_spot_update_event_results()
 	if refresh:
 		_refresh_events()
+
+func _spot_events_pending() -> bool:
+	return events_refreshing or _spot_website_events_loading or not event_detail_active.is_empty()
+
+func _spot_event_warning() -> String:
+	if not events_last_error.is_empty() and not _spot_website_events_error.is_empty():
+		return "Couldn't refresh event listings. Showing last available information."
+	return _spot_website_events_error if not _spot_website_events_error.is_empty() else events_last_error
+
+func _spot_event_title(record: Dictionary) -> String:
+	var title_data: Variant = record.get("title", {})
+	var title := _plain_spot_content(str(title_data.get("rendered", "Event"))) if title_data is Dictionary else "Event"
+	return title if not title.is_empty() else "Event"
+
+func _spot_upcoming_events(now: int) -> Array:
 	var upcoming: Array = []
-	var unknown: Array = []
-	var now := int(Time.get_unix_time_from_system())
-	for record in events_data:
-		if not record is Dictionary or record.has("local_image"):
-			continue
-		var url := str(record.get("link", ""))
-		if _event_is_upcoming(record, now):
+	var rare_shown := false
+	for record in _merged_live_events():
+		if record is Dictionary and not record.has("local_image") and _event_is_upcoming(record, now):
 			upcoming.append(record)
-		elif not event_metadata.has(url):
-			unknown.append(record)
-	upcoming.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+	upcoming.sort_custom(func(a: Dictionary, b: Dictionary):
 		return int(event_metadata.get(str(a.get("link", "")), {}).get("start", 0)) < int(event_metadata.get(str(b.get("link", "")), {}).get("start", 0))
 	)
-	content.add_child(_ui_action("My Saved Events", show_my_events))
-	content.add_child(_ui_label("Upcoming at The Spot", 20, TEXT))
-	var has_holiday_flyer := preload("res://scripts/spot_flyers.gd").add_to(content, "events")
-	if upcoming.is_empty() and not has_holiday_flyer:
-		var message := "Checking event dates..." if events_refreshing or not event_detail_active.is_empty() else "No upcoming events are currently listed."
-		content.add_child(_ui_label(message, 14, MUTED))
+	var result: Array = []
 	for record in upcoming:
-		_add_live_event_card(record, true)
-	if not unknown.is_empty() and event_detail_active.is_empty() and not events_refreshing:
-		content.add_child(_ui_label("Date to be confirmed", 18, TEXT))
-		for record in unknown:
-			_add_live_event_card(record, false)
-	if not events_last_error.is_empty():
-		content.add_child(_ui_label(events_last_error, 13, MUTED))
-	content.add_child(_ui_action("Refresh Events", _refresh_events.bind(true)))
+		var identity := _event_identity(record)
+		if identity.begins_with("rare|") or identity.begins_with("rarerecoveryaccountabilityreadinessemployment|"):
+			if rare_shown:
+				continue
+			rare_shown = true
+		result.append(record)
+	return result
 
-func _add_live_event_card(record: Dictionary, confirmed: bool) -> void:
-	var title_data = record.get("title", {})
-	var title := _decode_text(str(title_data.get("rendered", "Event"))) if title_data is Dictionary else "Event"
+func _spot_event_matches(record: Dictionary, now: int, confirmed: bool) -> bool:
+	var query := _spot_event_query.strip_edges().to_lower()
+	if not query.is_empty() and not _spot_event_title(record).to_lower().contains(query):
+		return false
+	if _spot_event_range == "All upcoming":
+		return true
+	if not confirmed:
+		return false
+	var start := int(event_metadata.get(str(record.get("link", "")), {}).get("start", 0))
+	var local := Time.get_datetime_dict_from_unix_time(now + PHOENIX_UTC_OFFSET)
+	var today_start := now - int(local.hour) * 3600 - int(local.minute) * 60 - int(local.second)
+	if _spot_event_range == "Next 7 days":
+		return start < today_start + 7 * 86400
+	var date := Time.get_datetime_dict_from_unix_time(maxi(start, now) + PHOENIX_UTC_OFFSET)
+	return int(date.year) == int(local.year) and int(date.month) == int(local.month)
+
+func _spot_event_month_key(start: int) -> String:
+	var date := Time.get_datetime_dict_from_unix_time(start + PHOENIX_UTC_OFFSET)
+	return _spot_month_name(int(date.month)) + " " + str(date.year)
+
+func _spot_update_event_status() -> void:
+	if is_instance_valid(title_label) and title_label.text == "Events" and is_instance_valid(_spot_event_status):
+		_spot_event_status.text = "Updating listings…" if _spot_events_pending() else (_spot_event_warning() if not _spot_event_warning().is_empty() else "Dates and times shown in Phoenix time.")
+		if is_instance_valid(_spot_event_saved_button):
+			_spot_event_saved_button.text = "Saved (" + str(_saved_upcoming_events(int(Time.get_unix_time_from_system())).size()) + ")"
+
+func _spot_update_event_results() -> void:
+	if not is_instance_valid(title_label) or title_label.text != "Events" or not is_instance_valid(_spot_event_results):
+		return
+	_spot_update_event_status()
+	var now := int(Time.get_unix_time_from_system())
+	var matches: Array = []
+	var unknown: Array = []
+	var date_rows: Array = []
+	for record in _spot_upcoming_events(now):
+		if _spot_event_matches(record, now, true):
+			matches.append(record)
+			date_rows.append(event_metadata.get(str(record.get("link", "")), {}))
+	var pending := _spot_events_pending()
+	if not pending and _spot_event_range == "All upcoming":
+		for record in _merged_live_events():
+			if record is Dictionary and not record.has("local_image") and not event_metadata.has(str(record.get("link", ""))) and _spot_event_matches(record, now, false):
+				unknown.append(record)
+	var unfiltered := _spot_event_query.strip_edges().is_empty() and _spot_event_range == "All upcoming"
+	var signature := JSON.stringify([matches, date_rows, unknown, unfiltered, pending if matches.is_empty() else false, _spot_event_warning() if matches.is_empty() else ""])
+	if signature == _spot_event_render_signature:
+		return
+	_spot_event_render_signature = signature
+	_cancel_product_images()
+	var results := _spot_event_results
+	_spot_clear_children(results)
+	var has_holiday_flyer := false
+	if unfiltered:
+		has_holiday_flyer = preload("res://scripts/spot_flyers.gd").add_to(results, "events")
+	results.add_child(_ui_label(str(matches.size()) + (" upcoming event" if matches.size() == 1 else " upcoming events") + (" · Phoenix time" if not matches.is_empty() else ""), 14, MUTED))
+	var month := ""
+	for record in matches:
+		var dates: Dictionary = event_metadata.get(str(record.get("link", "")), {})
+		var next_month := _spot_event_month_key(int(dates.get("start", 0)))
+		if next_month != month:
+			month = next_month
+			results.add_child(_ui_label(month, 20, GOLD))
+		_add_live_event_card(record, true, results)
+	if matches.is_empty() and not has_holiday_flyer:
+		var message := "Checking event dates…" if pending else ("No events match your search or date range." if not unfiltered else ("Event listings are temporarily unavailable." if not _spot_event_warning().is_empty() and unknown.is_empty() else "No upcoming events are currently listed."))
+		results.add_child(_ui_label(message, 15, TEXT))
+	if not unknown.is_empty():
+		results.add_child(_ui_label("Date to be confirmed", 18, GOLD))
+		for record in unknown:
+			_add_live_event_card(record, false, results)
+
+func _add_live_event_card(record: Dictionary, confirmed: bool, parent: Container = null) -> void:
+	var title := _spot_event_title(record)
 	var url := str(record.get("link", ""))
 	var panel := PanelContainer.new()
 	panel.add_theme_stylebox_override("panel", _ui_style(CARD, 12, 1, 14))
-	content.add_child(panel)
+	panel.set_meta("spot_event_link", url)
+	if parent == null:
+		content.add_child(panel)
+	else:
+		parent.add_child(panel)
 	var box := VBoxContainer.new()
 	box.add_theme_constant_override("separation", 10)
 	panel.add_child(box)
-	var embedded = record.get("_embedded", {})
-	if embedded is Dictionary:
-		var media = embedded.get("wp:featuredmedia", [])
-		if media is Array and not media.is_empty() and media[0] is Dictionary:
-			var image_url := str(media[0].get("source_url", ""))
-			if not image_url.is_empty():
-				var image := TextureRect.new()
-				image.custom_minimum_size.y = 245
-				image.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-				image.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-				image.set_meta("event_poster", true)
-				image.resized.connect(_fit_event_poster.bind(image))
-				image.stretch_mode = TextureRect.STRETCH_SCALE
-				image.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
-				box.add_child(image)
-				_load_product_image(image_url, image)
+	var image_urls := SpotWebsiteEvents.image_urls(record)
+	if not image_urls.is_empty():
+		var status := _ui_label("Loading flyer…", 12, MUTED)
+		status.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		box.add_child(status)
+		var image := TextureRect.new()
+		image.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		image.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		image.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+		image.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
+		image.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		image.set_meta("event_poster", true)
+		image.set_meta("event_flyer_status", weakref(status))
+		image.resized.connect(_fit_event_poster.bind(image))
+		image.hide()
+		box.add_child(image)
+		var first_url: String = image_urls.pop_front()
+		_load_product_image(first_url, image, image_urls)
 	box.add_child(_ui_label(title, 21, TEXT))
 	var dates: Dictionary = event_metadata.get(url, {})
 	box.add_child(_ui_label(str(dates.get("label", "Date to be confirmed")), 14, GOLD))
 	if not confirmed:
 		box.add_child(_ui_label("Check the website or contact The Spot to confirm this event's date.", 13, MUTED))
 	if not url.is_empty():
-		box.add_child(_ui_action("Remove from My Events" if saved_events.has(url) else "Save to My Events", _toggle_saved_event.bind(record)))
+		var save := _ui_action("Remove from My Events" if saved_events.has(url) else "Save to My Events", _toggle_saved_event.bind(record))
+		save.set_meta("spot_event_save_url", url)
+		box.add_child(save)
 		box.add_child(_ui_action("Event Details   ›", show_event_details.bind(record)))
+
+func _set_event_flyer_status(poster: TextureRect, loaded: bool) -> void:
+	if not is_instance_valid(poster):
+		return
+	var status_ref: Variant = poster.get_meta("event_flyer_status", null)
+	if status_ref is WeakRef:
+		var status: Variant = status_ref.get_ref()
+		if is_instance_valid(status):
+			status.visible = not loaded
+			if not loaded:
+				status.text = "Flyer unavailable right now"
+	if loaded:
+		poster.show()
+		_fit_event_poster(poster)
+		_spot_fit_event_poster_id.call_deferred(poster.get_instance_id())
+	else:
+		poster.hide()
+
+func _spot_fit_event_poster_id(instance_id: int) -> void:
+	var poster := instance_from_id(instance_id) as TextureRect
+	_fit_event_poster(poster)
 
 func _fit_event_poster(poster: TextureRect) -> void:
 	if is_instance_valid(poster) and poster.texture != null and poster.size.x > 0:
@@ -3479,8 +4053,10 @@ func _apply_gold_interaction(node: Node) -> void:
 		popup.add_theme_stylebox_override("hover", popup_outline)
 
 func _configure_scroll_node(node: Node) -> void:
-	if node is Button or node is LineEdit or node is TextEdit:
-		_apply_gold_interaction.call_deferred(node)
+	# Defer by instance ID, not a node reference: a rapid page change may free
+	# the node before the deferred styling work runs.
+	if node is Button or node is LineEdit or node is TextEdit or (node is PanelContainer and (node.get_parent() == content or node.has_meta("spot_event_link"))):
+		_spot_deferred_control_polish.call_deferred(node.get_instance_id())
 	if is_instance_valid(main_scroll) and main_scroll.is_ancestor_of(node) and node is Control:
 		if node is Label or node is TextureRect or node is ColorRect or node.has_meta("spot_scroll_decoration"):
 			node.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -3488,6 +4064,56 @@ func _configure_scroll_node(node: Node) -> void:
 			node.mouse_filter = Control.MOUSE_FILTER_PASS
 		if node is BaseButton:
 			node.mouse_force_pass_scroll_events = true
+
+func _spot_deferred_control_polish(instance_id: int) -> void:
+	var node := instance_from_id(instance_id) as Node
+	if not is_instance_valid(node) or node.is_queued_for_deletion() or not is_ancestor_of(node):
+		return
+	if node is Button or node is LineEdit or node is TextEdit:
+		_apply_gold_interaction(node)
+	if node is Button and not node.toggle_mode and not node is OptionButton:
+		_spot_wire_button_feedback(node)
+	if node is PanelContainer and (node.get_parent() == content or node.has_meta("spot_event_link")):
+		_spot_polish_card(node)
+
+func _spot_polish_card(panel: PanelContainer) -> void:
+	if not is_instance_valid(panel) or panel.is_queued_for_deletion() or (panel.get_parent() != content and not panel.has_meta("spot_event_link")):
+		return
+	if not panel.has_theme_stylebox_override("panel"):
+		return
+	var style := panel.get_theme_stylebox("panel") as StyleBoxFlat
+	if style == null or style.shadow_size > 0 or style.bg_color.a < 0.85:
+		return
+	# Keep the existing palette, corner treatment, margins and borders.
+	var polished := style.duplicate() as StyleBoxFlat
+	polished.shadow_color = Color(0.02, 0.0, 0.01, 0.24)
+	polished.shadow_size = 4
+	polished.shadow_offset = Vector2(0, 2)
+	panel.add_theme_stylebox_override("panel", polished)
+
+func _spot_wire_button_feedback(button: Button) -> void:
+	if not is_instance_valid(button) or button.is_queued_for_deletion() or not is_instance_valid(main_scroll):
+		return
+	if not main_scroll.is_ancestor_of(button) or button.toggle_mode or button is OptionButton or button.has_meta("spot_tap_color"):
+		return
+	button.set_meta("spot_tap_color", button.self_modulate)
+	button.button_down.connect(_spot_button_feedback.bind(button, true))
+	button.button_up.connect(_spot_button_feedback.bind(button, false))
+	button.mouse_exited.connect(_spot_button_feedback.bind(button, false))
+
+func _spot_button_feedback(button: Button, pressed: bool) -> void:
+	if not is_instance_valid(button) or button.is_queued_for_deletion() or not button.has_meta("spot_tap_color"):
+		return
+	if button.has_meta("spot_tap_tween"):
+		var old_tween := button.get_meta("spot_tap_tween") as Tween
+		if old_tween != null and old_tween.is_valid():
+			old_tween.kill()
+	var base_color: Color = button.get_meta("spot_tap_color")
+	var target := base_color * Color(0.90, 0.90, 0.90, 1.0) if pressed and not button.disabled else base_color
+	var tween := button.create_tween()
+	button.set_meta("spot_tap_tween", tween)
+	tween.set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+	tween.tween_property(button, "self_modulate", target, 0.08 if pressed else 0.13)
 
 
 func _configure_scroll_branch(node: Node) -> void:
@@ -3523,7 +4149,7 @@ func _input(event: InputEvent) -> void:
 			else:
 				touch_scroll_velocity = 0.0
 			if touch_scroll_button_disabled_by_drag and is_instance_valid(touch_scroll_pressed_button):
-				call_deferred("_restore_touch_scroll_button", touch_scroll_pressed_button)
+				_spot_restore_touch_scroll_button_id.call_deferred(touch_scroll_pressed_button.get_instance_id())
 			touch_scroll_tracking = false
 			touch_scroll_dragging = false
 			touch_scroll_index = -1
@@ -3577,9 +4203,15 @@ func _get_scroll_button_at(control: Control) -> BaseButton:
 	return null
 
 
+func _spot_restore_touch_scroll_button_id(instance_id: int) -> void:
+	var button := instance_from_id(instance_id) as BaseButton
+	_restore_touch_scroll_button(button)
+
 func _restore_touch_scroll_button(button: BaseButton) -> void:
 	if is_instance_valid(button):
 		button.disabled = false
+		if button is Button:
+			_spot_button_feedback(button, false)
 
 # Personal tools use local storage only; no account or analytics are required.
 func _load_personal_data() -> void:
@@ -3600,6 +4232,7 @@ func _load_personal_data() -> void:
 	recovery_reflection = str(data.get("reflection", ""))
 	spot_reflection = str(data.get("spot_reflection", ""))
 	anniversary_celebrations = bool(data.get("celebrations", true))
+	_spot_reduce_motion = bool(data.get("reduce_navigation_motion", false))
 	last_anniversary_seen = str(data.get("anniversary_seen", ""))
 
 func _save_personal_data() -> void:
@@ -3607,7 +4240,7 @@ func _save_personal_data() -> void:
 	if file == null:
 		_show_update_message("Unable to save", "Your device could not save this change. Please check available storage.")
 		return
-	file.store_string(JSON.stringify({"meetings": saved_meetings, "events": saved_events, "recovery_date": recovery_date, "schedule_saved_at": schedule_saved_at, "reflection": recovery_reflection, "spot_reflection": spot_reflection, "celebrations": anniversary_celebrations, "anniversary_seen": last_anniversary_seen}))
+	file.store_string(JSON.stringify({"meetings": saved_meetings, "events": saved_events, "recovery_date": recovery_date, "schedule_saved_at": schedule_saved_at, "reflection": recovery_reflection, "spot_reflection": spot_reflection, "celebrations": anniversary_celebrations, "reduce_navigation_motion": _spot_reduce_motion, "anniversary_seen": last_anniversary_seen}))
 
 func _meeting_key(meeting: Dictionary) -> String:
 	return JSON.stringify([str(meeting.get("day", "")).strip_edges(), str(meeting.get("time", "")).strip_edges(), str(meeting.get("meeting", "")).strip_edges(), str(meeting.get("room", "")).strip_edges()])
@@ -3666,22 +4299,46 @@ func _toggle_saved_meeting(meeting: Dictionary) -> void:
 	else:
 		saved_meetings[key] = meeting.duplicate(true)
 	_save_personal_data()
+	var previous_scroll := main_scroll.scroll_vertical
 	if title_label.text == "Meeting Details":
 		show_meeting_details(_spot_meeting_details_record, _spot_meeting_origin)
+		_spot_restore_page_scroll("Meeting Details", previous_scroll)
 	elif title_label.text == "My Meetings":
 		show_my_meetings()
+		_spot_restore_page_scroll("My Meetings", previous_scroll)
 	elif title_label.text == "My Week at The Spot":
 		show_my_week()
+		_spot_restore_page_scroll("My Week at The Spot", previous_scroll)
 	else:
 		_update_meeting_results()
 
 func _add_meeting_filters() -> void:
-	saved_meetings_button = _ui_action("My Meetings · " + str(saved_meetings.size()) + " saved", show_my_meetings)
-	content.add_child(saved_meetings_button)
+	# Keep frequently used navigation in reach; advanced filtering is optional.
+	var shortcuts := HBoxContainer.new()
+	shortcuts.add_theme_constant_override("separation", 8)
+	content.add_child(shortcuts)
+	saved_meetings_button = _ui_action("My Meetings (" + str(saved_meetings.size()) + ")", show_my_meetings)
+	shortcuts.add_child(saved_meetings_button)
+	shortcuts.add_child(_ui_action("Refresh", _spot_refresh_meetings))
+
+	var schedule := HBoxContainer.new()
+	schedule.add_theme_constant_override("separation", 6)
+	content.add_child(schedule)
+	_spot_meeting_today_button = _ui_action("Today", func(): _select_meeting_day(WEEKDAYS[int(_phoenix_date().weekday)]))
+	_spot_meeting_week_button = _ui_action("Full Week", func(): _select_meeting_day("Any day"))
+	for button in [_spot_meeting_today_button, _spot_meeting_week_button]:
+		button.toggle_mode = true
+		schedule.add_child(button)
+
+	var search_row := HBoxContainer.new()
+	search_row.add_theme_constant_override("separation", 8)
+	content.add_child(search_row)
 	var search := LineEdit.new()
-	search.placeholder_text = "Search meetings, fellowship or room"
+	search.placeholder_text = "Search meetings"
+	search.clear_button_enabled = true
 	search.text = meeting_query
-	search.custom_minimum_size.y = 48
+	search.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	search.custom_minimum_size.y = 46
 	search.add_theme_stylebox_override("normal", _ui_style(CARD, 10, 1, 10))
 	search.add_theme_color_override("font_color", TEXT)
 	search.text_changed.connect(func(value: String):
@@ -3694,19 +4351,60 @@ func _add_meeting_filters() -> void:
 			add_child(personal_search_timer)
 		personal_search_timer.start()
 	)
-	content.add_child(search)
-	var filter_row := HBoxContainer.new()
-	filter_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	filter_row.add_theme_constant_override("separation", 8)
-	content.add_child(filter_row)
-	_add_personal_filter(["Any day"] + WEEKDAYS, selected_meeting_day, _select_meeting_day, filter_row, "Day: ")
-	_add_personal_filter(["All fellowships", "AA", "CA", "CMA", "FA", "HA", "NA", "RA", "CoDA", "Al-Anon", "Workshops", "All inclusive"], meeting_fellowship, func(value: String): meeting_fellowship = value; _update_meeting_results(), filter_row)
-	_add_personal_filter(["Any time", "Morning", "Afternoon", "Evening"], meeting_time_filter, func(value: String): meeting_time_filter = value; _update_meeting_results())
-	_add_personal_filter(["Any format", "Open", "Closed"], meeting_format_filter, func(value: String): meeting_format_filter = value; _update_meeting_results())
-	content.add_child(_ui_action("Clear Search & Filters", _reset_meeting_filters))
+	search_row.add_child(search)
+	_spot_meeting_filter_button = _ui_action("Filters", _spot_toggle_meeting_filters)
+	_spot_meeting_filter_button.size_flags_horizontal = Control.SIZE_SHRINK_END
+	_spot_meeting_filter_button.custom_minimum_size.x = 96
+	search_row.add_child(_spot_meeting_filter_button)
+
+	_spot_meeting_filter_panel = PanelContainer.new()
+	_spot_meeting_filter_panel.add_theme_stylebox_override("panel", _ui_style(CARD, 11, 1, 10))
+	content.add_child(_spot_meeting_filter_panel)
+	var filter_box := VBoxContainer.new()
+	filter_box.add_theme_constant_override("separation", 8)
+	_spot_meeting_filter_panel.add_child(filter_box)
+	_add_personal_filter(["Any day"] + WEEKDAYS, selected_meeting_day, _select_meeting_day, filter_box, "Day: ")
+	_spot_meeting_day_picker = filter_box.get_child(0) as OptionButton
+	_add_personal_filter(["All fellowships", "AA", "CA", "CMA", "FA", "HA", "NA", "RA", "CoDA", "Al-Anon", "Workshops", "All inclusive"], meeting_fellowship, func(value: String): meeting_fellowship = value; _update_meeting_results(), filter_box, "Group: ")
+	_add_personal_filter(["Any time", "Morning", "Afternoon", "Evening"], meeting_time_filter, func(value: String): meeting_time_filter = value; _update_meeting_results(), filter_box, "Time: ")
+	_add_personal_filter(["Any format", "Open", "Closed"], meeting_format_filter, func(value: String): meeting_format_filter = value; _update_meeting_results(), filter_box, "Format: ")
+	filter_box.add_child(_ui_action("Clear Search & Filters", _reset_meeting_filters))
+	_spot_sync_meeting_controls()
+
+func _spot_toggle_meeting_filters() -> void:
+	_spot_meeting_filters_open = not _spot_meeting_filters_open
+	_spot_sync_meeting_controls()
+
+func _spot_sync_meeting_controls() -> void:
+	if not is_instance_valid(_spot_meeting_filter_panel) or not is_instance_valid(_spot_meeting_filter_button):
+		return
+	var today: String = WEEKDAYS[int(_phoenix_date().weekday)]
+	var count := int(meeting_fellowship != "All fellowships") + int(meeting_time_filter != "Any time") + int(meeting_format_filter != "Any format")
+	if selected_meeting_day != today and selected_meeting_day != "Any day":
+		count += 1
+	_spot_meeting_filter_panel.visible = _spot_meeting_filters_open
+	_spot_meeting_filter_button.text = ("Filters (" + str(count) + ")" if count > 0 else "Filters") + ("  −" if _spot_meeting_filters_open else "  +")
+	var filter_style := _ui_style(Color("#5B0715"), 9, 1, 8)
+	if count > 0 or _spot_meeting_filters_open:
+		filter_style.border_color = GOLD
+	_spot_meeting_filter_button.add_theme_stylebox_override("normal", filter_style)
+	for button in [_spot_meeting_today_button, _spot_meeting_week_button]:
+		if not is_instance_valid(button):
+			continue
+		var selected := selected_meeting_day == (today if button == _spot_meeting_today_button else "Any day")
+		button.set_pressed_no_signal(selected)
+		var active_style := _ui_style(Color("#5B1423"), 9, 1, 8)
+		active_style.border_color = GOLD
+		button.add_theme_stylebox_override("pressed", active_style)
+		button.add_theme_stylebox_override("hover_pressed", active_style)
+	if is_instance_valid(_spot_meeting_day_picker):
+		_spot_meeting_day_picker.select(maxi((["Any day"] + WEEKDAYS).find(selected_meeting_day), 0))
 
 func _add_personal_filter(options: Array, selected: String, action: Callable, parent: Container = null, label_prefix: String = "") -> void:
 	var picker := OptionButton.new()
+	picker.fit_to_longest_item = false
+	picker.clip_text = true
+	picker.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	picker.custom_minimum_size.y = 44
 	picker.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	picker.add_theme_stylebox_override("normal", _ui_style(CARD, 10, 1, 10))
@@ -3778,7 +4476,8 @@ func _update_meeting_results() -> void:
 	if title_label == null or title_label.text != "Meetings" or not is_instance_valid(meeting_results):
 		return
 	if is_instance_valid(saved_meetings_button):
-		saved_meetings_button.text = "My Meetings · " + str(saved_meetings.size()) + " saved"
+		saved_meetings_button.text = "My Meetings (" + str(saved_meetings.size()) + ")"
+	_spot_sync_meeting_controls()
 	for child in meeting_results.get_children():
 		meeting_results.remove_child(child)
 		child.queue_free()
@@ -3786,13 +4485,25 @@ func _update_meeting_results() -> void:
 	for meeting in meetings_data:
 		if meeting is Dictionary and _meeting_matches(meeting):
 			matching.append(meeting)
-	matching.sort_custom(func(a: Dictionary, b: Dictionary): return _meeting_minutes(a) < _meeting_minutes(b))
-	meeting_results.add_child(_ui_label(str(matching.size()) + " meetings match", 14, MUTED))
+	var today := int(_phoenix_date().weekday)
+	matching.sort_custom(func(a: Dictionary, b: Dictionary):
+		var a_day := posmod(WEEKDAYS.find(str(a.get("day", ""))) - today, 7)
+		var b_day := posmod(WEEKDAYS.find(str(b.get("day", ""))) - today, 7)
+		return _meeting_minutes(a) < _meeting_minutes(b) if a_day == b_day else a_day < b_day
+	)
+	var scope := "Full week" if selected_meeting_day == "Any day" else ("Today" if selected_meeting_day == WEEKDAYS[today] else selected_meeting_day)
+	meeting_results.add_child(_ui_label(scope + " · " + str(matching.size()) + (" matching meeting" if matching.size() == 1 else " matching meetings"), 14, MUTED))
+	var current_day := ""
 	for meeting in matching:
-		meeting_results.add_child(_personal_meeting_card(meeting))
+		var day := str(meeting.get("day", ""))
+		if day != current_day:
+			current_day = day
+			var caption := "Today · " + day if day == WEEKDAYS[today] else day
+			meeting_results.add_child(_ui_label(caption, 19, GOLD))
+		meeting_results.add_child(_spot_compact_meeting_card(meeting))
 	if matching.is_empty():
-		meeting_results.add_child(_ui_label("No matching meetings. Try another day or clear your filters.", 15, TEXT))
-	meeting_results.add_child(_ui_label(_offline_schedule_caption(), 12, MUTED))
+		var message := "Loading meeting schedule…" if _spot_meetings_loading and meetings_data.is_empty() else ("Meeting schedule unavailable. Tap Refresh to try again." if not _spot_meetings_error.is_empty() and meetings_data.is_empty() else "No matching meetings. Try another day or clear your filters.")
+		meeting_results.add_child(_ui_label(message, 15, TEXT))
 
 func _offline_schedule_caption() -> String:
 	if schedule_saved_at > 0:
@@ -3842,23 +4553,16 @@ func _add_personal_home_card() -> void:
 	heading.add_child(_ui_label("My Spot", 27, TEXT))
 	box.add_child(_ui_label("Your plans. Your people. Your place.", 14, MUTED))
 	var now := int(Time.get_unix_time_from_system())
-	var next_time := 0
-	var next_record: Dictionary = {}
-	for meeting in _saved_meeting_records():
-		var stamp := _next_meeting_timestamp(meeting, now)
-		if stamp > 0 and (next_time == 0 or stamp < next_time):
-			next_time = stamp
-			next_record = meeting
+	var next_plan := _spot_next_saved_plan(now)
 	var meeting_panel := PanelContainer.new()
 	meeting_panel.add_theme_stylebox_override("panel", _ui_style(Color("#21090F"), 10, 0, 12))
 	box.add_child(meeting_panel)
 	var meeting_box := VBoxContainer.new()
 	meeting_box.add_theme_constant_override("separation", 6)
 	meeting_panel.add_child(meeting_box)
-	meeting_box.add_child(_ui_label("MY NEXT MEETING", 11, GOLD))
-	if not next_record.is_empty():
-		meeting_box.add_child(_ui_label(_decode_text(str(next_record.get("meeting", ""))).split("|")[0].strip_edges(), 18, TEXT))
-		meeting_box.add_child(_ui_label(str(next_record.get("day", "")) + " · " + str(next_record.get("time", "")) + " · Phoenix time", 13, MUTED))
+	meeting_box.add_child(_ui_label("MY NEXT PLAN", 11, GOLD))
+	if not next_plan.is_empty():
+		_spot_add_saved_plan_preview(meeting_box, next_plan, "home")
 	else:
 		meeting_box.add_child(_ui_label("Make plans to come on in.", 18, TEXT))
 		meeting_box.add_child(_ui_label("Save a meeting or event to build your week at The Spot.", 13, MUTED))
@@ -3892,7 +4596,12 @@ func _add_personal_home_card() -> void:
 	for state in ["font_color", "font_hover_color", "font_pressed_color"]:
 		open.add_theme_color_override(state, Color("#260A10"))
 	box.add_child(open)
-	if not next_record.is_empty():
+	var quick_tools := HBoxContainer.new()
+	quick_tools.add_theme_constant_override("separation", 8)
+	box.add_child(quick_tools)
+	quick_tools.add_child(_ui_action("Meeting Log", _spot_open_current_log))
+	quick_tools.add_child(_ui_action("Support Circle", show_support_circle))
+	if not next_plan.is_empty():
 		box.add_child(_ui_label("Based on your saved schedule; confirm any changes.", 10, MUTED))
 
 func _toggle_saved_event(record: Dictionary) -> void:
@@ -3909,12 +4618,19 @@ func _toggle_saved_event(record: Dictionary) -> void:
 	_save_personal_data()
 	if title_label.text == "My Events":
 		show_my_events()
-	elif title_label.text == "Event Details":
-		show_event_details(record)
+	elif title_label.text == "Event Details" or title_label.text == "Events":
+		_spot_refresh_event_save_buttons(content, url)
+		_spot_update_event_status()
 	elif title_label.text == "My Week at The Spot":
 		show_my_week()
 	else:
 		show_events(false)
+
+func _spot_refresh_event_save_buttons(node: Node, url: String) -> void:
+	if node is Button and str(node.get_meta("spot_event_save_url", "")) == url:
+		node.text = "Remove from My Events" if saved_events.has(url) else "Save to My Events"
+	for child in node.get_children():
+		_spot_refresh_event_save_buttons(child, url)
 
 func _saved_upcoming_events(now: int) -> Array:
 	var items: Array = []
@@ -4098,6 +4814,7 @@ func _confirm_delete_recovery_date() -> void:
 	popup.popup_centered()
 
 func _reset_meeting_filters() -> void:
+	_spot_meeting_filters_open = false
 	selected_meeting_day = "Any day"
 	meeting_query = ""
 	meeting_fellowship = "All fellowships"
@@ -4466,6 +5183,11 @@ func show_my_spot() -> void:
 	var week := _ui_text_card("My Week at The Spot", "Your saved meetings and events, together in one schedule.")
 	week.add_child(_ui_action("Plan My Week   ›", show_my_week))
 	week.add_child(_ui_action("My Reminders   ›", _spot_show_reminders))
+	var log := _ui_text_card("My Meeting Log", _spot_meeting_log_caption())
+	log.add_child(_ui_action("View My Meeting Log   ›", _spot_open_current_log))
+	log.add_child(_ui_action("Log a Meeting   +", _spot_open_log_form.bind({}, {})))
+	var circle := _ui_text_card("Support Circle", "Keep trusted people within reach.")
+	circle.add_child(_ui_action("Open Support Circle   ›", show_support_circle))
 	if _valid_recovery_date(recovery_date):
 		var stats := _recovery_stats()
 		var hero := _ui_text_card("YOUR RECOVERY", "")
@@ -4500,22 +5222,16 @@ func show_my_spot() -> void:
 	else:
 		var welcome := _ui_text_card("Your Journey Matters", "Save your meetings, keep private reflections, and celebrate your recovery. No account needed.")
 		welcome.add_child(_ui_action("Set My Recovery Start Date", _edit_recovery_date))
-	var next := _ui_text_card("My Next Meeting", "")
+	var next := _ui_text_card("My Next Plan", "")
 	var now := int(Time.get_unix_time_from_system())
-	var next_time := 0
-	var next_meeting: Dictionary = {}
-	for meeting in _saved_meeting_records():
-		var stamp := _next_meeting_timestamp(meeting, now)
-		if stamp > 0 and (next_time == 0 or stamp < next_time):
-			next_time = stamp
-			next_meeting = meeting
-	if next_meeting.is_empty():
-		next.add_child(_ui_label("Save a meeting to start planning your week at The Spot.", 14, MUTED))
+	var next_plan := _spot_next_saved_plan(now)
+	if next_plan.is_empty():
+		next.add_child(_ui_label("Save a meeting or event to start planning your week at The Spot.", 14, MUTED))
 	else:
-		next.add_child(_ui_label(str(next_meeting.get("day", "")) + ", " + _display_recovery_date(Time.get_date_string_from_unix_time(next_time + PHOENIX_UTC_OFFSET)) + " · Phoenix time", 12, MUTED))
-		next.add_child(_ui_meeting_row(next_meeting, false))
+		_spot_add_saved_plan_preview(next, next_plan, "my_spot")
 		next.add_child(_ui_label("Based on your saved schedule. Confirm any changes with The Spot.", 11, MUTED))
-	next.add_child(_ui_action("My Weekly Schedule · " + str(saved_meetings.size()) + " saved   ›", show_my_meetings))
+	next.add_child(_ui_action("View My Week   ›", show_my_week))
+	next.add_child(_ui_action("My Meetings · " + str(saved_meetings.size()) + " saved   ›", show_my_meetings))
 	var tools := _more_group("MAKE IT YOURS")
 	var upcoming := _saved_upcoming_events(now).size()
 	tools.add_child(_more_action_button("★", "My Events", str(upcoming) + " saved upcoming" if upcoming > 0 else "The gatherings you want to be part of.", show_my_events))
@@ -4523,6 +5239,28 @@ func show_my_spot() -> void:
 	tools.add_child(_more_action_button("i", "Community Updates", "What's happening at The Spot.", show_community_updates))
 	tools.add_child(_more_action_button("♥", "What The Spot Means to Me", "Read community testimonials and share your story.", show_our_stories))
 	content.add_child(_ui_label("No account. Your personal information stays on this device.", 12, MUTED))
+
+func _spot_next_saved_plan(now: int) -> Dictionary:
+	var best: Dictionary = {}
+	for meeting in _saved_meeting_records():
+		var stamp := _next_meeting_timestamp(meeting, now)
+		if stamp >= now and stamp > 0 and (best.is_empty() or stamp < int(best.stamp)):
+			best = {"kind": "meeting", "stamp": stamp, "record": meeting}
+	for item in _saved_upcoming_events(now):
+		var stamp := int(item.dates.get("start", 0))
+		if stamp >= now and stamp > 0 and (best.is_empty() or stamp < int(best.stamp)):
+			best = {"kind": "event", "stamp": stamp, "record": item.record, "dates": item.dates}
+	return best
+
+func _spot_add_saved_plan_preview(box: VBoxContainer, plan: Dictionary, origin: String) -> void:
+	var record: Dictionary = plan.record
+	if plan.kind == "event":
+		box.add_child(_spot_event_preview(record, plan.dates))
+		box.add_child(_ui_action("Event Details   ›", show_event_details.bind(record)))
+	else:
+		box.add_child(_ui_label(_format_event_time(int(plan.stamp)) + " · Phoenix time", 13, GOLD))
+		box.add_child(_ui_meeting_row(record, false))
+		box.add_child(_ui_action("Meeting Details   ›", show_meeting_details.bind(record, origin)))
 
 func _edit_spot_reflection() -> void:
 	var view := _recovery_overlay()
@@ -4571,8 +5309,17 @@ func _plain_spot_content(raw: String) -> String:
 	return clean.strip_edges().substr(0, 12000)
 
 func show_event_details(record: Dictionary) -> void:
+	if title_label.text != "Event Details":
+		_spot_event_origin = title_label.text if title_label.text in ["Events", "My Events", "My Week at The Spot", "Welcome Home", "My Spot"] else "Events"
+		_spot_event_return_scroll = main_scroll.scroll_vertical
+	var requested_url := str(record.get("link", ""))
+	for current in _merged_live_events():
+		if current is Dictionary and str(current.get("link", "")) == requested_url and not requested_url.is_empty():
+			record = current
+			break
 	_clear("Event Details")
 	event_details_record = record.duplicate(true)
+	_spot_add_back_action(_spot_event_back_caption(), _spot_back_from_event)
 	_add_page_header("Event Details", "Make plans to connect at The Spot.", "events", "")
 	var url := str(record.get("link", ""))
 	if not event_metadata.has(url) and saved_events.has(url):
@@ -4594,7 +5341,50 @@ func show_event_details(record: Dictionary) -> void:
 	visit.add_child(_ui_action("Contact The Spot", _show_contact_location))
 	if not url.is_empty():
 		visit.add_child(_ui_action("Original Event Listing", _open_more_link.bind(url)))
-	content.add_child(_ui_action("Back to Events", show_events.bind(false)))
+	content.add_child(_ui_action("Back to " + _spot_event_back_caption(), _spot_back_from_event))
+
+func _spot_event_back_caption() -> String:
+	match _spot_event_origin:
+		"Welcome Home": return "Home"
+		"My Events": return "My Events"
+		"My Spot": return "My Spot"
+		"My Week at The Spot": return "My Week"
+	return "Events"
+
+func _spot_back_from_event() -> void:
+	var origin := _spot_event_origin
+	var scroll := _spot_event_return_scroll
+	match origin:
+		"Welcome Home": show_home()
+		"My Events": show_my_events()
+		"My Spot": show_my_spot()
+		"My Week at The Spot": show_my_week()
+		_: show_events(false)
+	_spot_restore_page_scroll(title_label.text, scroll)
+	if origin == "Events":
+		_spot_reveal_returned_event.call_deferred(str(event_details_record.get("link", "")), _spot_page_build_serial)
+
+func _spot_reveal_returned_event(url: String, serial: int) -> void:
+	# Reveal the original card after layout. A later page change cancels this.
+	await get_tree().process_frame
+	if serial != _spot_page_build_serial or not is_instance_valid(title_label) or title_label.text != "Events" or not is_instance_valid(_spot_event_results):
+		return
+	for child in _spot_event_results.get_children():
+		if child is Control and not url.is_empty() and str(child.get_meta("spot_event_link", "")) == url:
+			main_scroll.scroll_vertical = maxi(0, roundi(main_scroll.scroll_vertical + child.global_position.y - main_scroll.global_position.y - 8))
+			return
+
+func _spot_add_back_action(caption: String, action: Callable) -> void:
+	var back := _ui_action("‹   " + caption, action)
+	back.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	back.add_theme_stylebox_override("normal", _ui_style(Color.TRANSPARENT, 0, 0, 8))
+	content.add_child(back)
+
+func _spot_restore_page_scroll(page: String, position_y: int) -> void:
+	var serial := _spot_page_build_serial
+	await get_tree().process_frame
+	if serial == _spot_page_build_serial and is_instance_valid(title_label) and title_label.text == page:
+		main_scroll.scroll_vertical = position_y
 
 func _week_items(now: int) -> Array:
 	var items: Array = []
@@ -5224,6 +6014,8 @@ func _poll_calendar_result() -> void:
 var _spot_decode_thread: Thread
 var _spot_decode_target: WeakRef
 var _spot_decode_revision := 0
+var _spot_decode_record: Dictionary = {}
+var _spot_decode_bytes := PackedByteArray()
 var _spot_texture_cache: Dictionary = {}
 
 func _spot_texture(path: String) -> Texture2D:
@@ -5258,13 +6050,30 @@ func _spot_finish_image_decode() -> void:
 	_spot_decode_thread = null
 	var target: Variant = _spot_decode_target.get_ref() if _spot_decode_target != null else null
 	_spot_decode_target = null
-	if image == null or not is_instance_valid(target) or not target.is_inside_tree() or int(target.get_meta("image_revision", 0)) != _spot_decode_revision:
+	var record: Dictionary = _spot_decode_record
+	var source_bytes: PackedByteArray = _spot_decode_bytes
+	_spot_decode_record = {}
+	_spot_decode_bytes = PackedByteArray()
+	if record.is_empty():
+		return
+	if image == null:
+		var was_cached := bool(record.get("from_cache", false))
+		if was_cached:
+			DirAccess.remove_absolute(str(record.get("cache_path", "")))
+		_retry_image_or_finish(record, was_cached)
+		return
+	# Cache only bytes that decoded as a genuine supported image.
+	if not bool(record.get("from_cache", false)):
+		var file := FileAccess.open(str(record["cache_path"]), FileAccess.WRITE)
+		if file != null:
+			file.store_buffer(source_bytes)
+	if not _image_target_is_current(target, record) or int(target.get_meta("image_revision", 0)) != _spot_decode_revision:
 		return
 	target.texture = ImageTexture.create_from_image(image)
 	if target.has_meta("shop_product_photo"):
 		_fit_shop_product_image(target)
 	if target.has_meta("event_poster"):
-		_fit_event_poster(target)
+		_set_event_flyer_status(target, true)
 
 func _exit_tree() -> void:
 	# Shutdown joins safely; switching tabs never waits for a running worker.
@@ -5621,6 +6430,11 @@ func _spot_select_week_date(date: String) -> void:
 func show_my_week() -> void:
 	_clear("My Week at The Spot")
 	_add_page_header("My Week", "Your saved plans · Phoenix time", "my spot", "")
+	var personal_actions := HBoxContainer.new()
+	personal_actions.add_theme_constant_override("separation", 8)
+	content.add_child(personal_actions)
+	personal_actions.add_child(_ui_action("Meeting Log", _spot_open_current_log))
+	personal_actions.add_child(_ui_action("Log Attendance", _spot_open_log_form.bind({}, {})))
 	var now := int(Time.get_unix_time_from_system())
 	var days := _spot_week_days(now)
 	var dates: Array = []
@@ -5697,6 +6511,63 @@ func _spot_week_meeting_card(meeting: Dictionary, now: int) -> VBoxContainer:
 	box.add_child(footer)
 	return box
 
+# One large touch target per meeting. Actions stay on its detail page.
+func _spot_compact_meeting_card(meeting: Dictionary) -> Button:
+	var button := Button.new()
+	button.set_meta("spot_meeting_row", true)
+	button.custom_minimum_size.y = 76
+	button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	button.mouse_force_pass_scroll_events = true
+	button.tooltip_text = _decode_text(str(meeting.get("meeting", "Meeting")))
+	button.add_theme_stylebox_override("normal", _ui_style(CARD, 11, 1, 8))
+	button.add_theme_stylebox_override("hover", _ui_style(Color("#741326"), 11, 1, 8))
+	button.add_theme_stylebox_override("pressed", _ui_style(Color("#5B0715"), 11, 1, 8))
+	var row := HBoxContainer.new()
+	row.set_meta("spot_scroll_decoration", true)
+	row.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	row.offset_left = 10
+	row.offset_right = -10
+	row.offset_top = 8
+	row.offset_bottom = -8
+	row.add_theme_constant_override("separation", 10)
+	button.add_child(row)
+	var badge := PanelContainer.new()
+	badge.set_meta("spot_scroll_decoration", true)
+	badge.custom_minimum_size = Vector2(60, 58)
+	badge.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	badge.add_theme_stylebox_override("panel", _ui_style(GOLD, 9, 0, 4))
+	row.add_child(badge)
+	var time := str(meeting.get("time", "")).strip_edges().to_upper().replace(" ", "").replace("AM", "\nAM").replace("PM", "\nPM")
+	var time_label := _ui_label(time, 16, Color("#351016"))
+	time_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	time_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	badge.add_child(time_label)
+	var info := VBoxContainer.new()
+	info.set_meta("spot_scroll_decoration", true)
+	info.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	info.alignment = BoxContainer.ALIGNMENT_CENTER
+	info.add_theme_constant_override("separation", 2)
+	row.add_child(info)
+	var parts := _decode_text(str(meeting.get("meeting", "Meeting"))).split("|", false)
+	info.add_child(_ui_label(parts[0].strip_edges() if not parts.is_empty() else "Meeting", 17, TEXT))
+	var summary := _spot_meeting_summary(meeting)
+	if not summary.is_empty():
+		info.add_child(_ui_label(summary, 13, MUTED))
+	if saved_meetings.has(_meeting_key(meeting)):
+		info.add_child(_ui_label("Saved", 12, GOLD))
+	var arrow := _ui_label("›", 24, GOLD)
+	arrow.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	arrow.custom_minimum_size.x = 14
+	arrow.autowrap_mode = TextServer.AUTOWRAP_OFF
+	arrow.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	row.add_child(arrow)
+	# Wrapped names and room details must have enough vertical space on small phones.
+	row.minimum_size_changed.connect(func():
+		button.custom_minimum_size.y = maxf(76, row.get_combined_minimum_size().y + 16)
+	)
+	button.pressed.connect(show_meeting_details.bind(meeting, "meetings"))
+	return button
+
 func _personal_meeting_card(meeting: Dictionary) -> VBoxContainer:
 	var card := VBoxContainer.new()
 	card.add_theme_constant_override("separation", 6)
@@ -5737,22 +6608,27 @@ func _spot_meeting_summary(meeting: Dictionary) -> String:
 	return " · ".join(details)
 
 func _spot_back_from_meeting() -> void:
+	var scroll := _spot_meeting_return_scroll
 	if _spot_meeting_origin == "week":
 		show_my_week()
 	elif _spot_meeting_origin == "saved":
 		show_my_meetings()
+	elif _spot_meeting_origin == "home":
+		show_home()
+	elif _spot_meeting_origin == "my_spot":
+		show_my_spot()
 	else:
 		show_meetings()
+	_spot_restore_page_scroll(title_label.text, scroll)
 
 func show_meeting_details(meeting: Dictionary, origin: String = "meetings") -> void:
+	if title_label.text != "Meeting Details":
+		_spot_meeting_return_scroll = main_scroll.scroll_vertical
 	_spot_meeting_details_record = meeting.duplicate(true)
 	_spot_meeting_origin = origin
 	_clear("Meeting Details")
-	_sync_navigation("My Week at The Spot" if origin in ["week", "saved"] else "Meetings")
-	var back := _ui_action("‹   " + ("My Week" if origin == "week" else ("My Meetings" if origin == "saved" else "Meetings")), _spot_back_from_meeting)
-	back.alignment = HORIZONTAL_ALIGNMENT_LEFT
-	back.add_theme_stylebox_override("normal", _ui_style(Color.TRANSPARENT, 0, 0, 0))
-	content.add_child(back)
+	var back_caption := "My Week" if origin == "week" else ("My Meetings" if origin == "saved" else ("Home" if origin == "home" else ("My Spot" if origin == "my_spot" else "Meetings")))
+	_spot_add_back_action(back_caption, _spot_back_from_meeting)
 	var parts := _decode_text(str(meeting.get("meeting", "Meeting"))).split("|", false)
 	var heading := parts[0].strip_edges() if not parts.is_empty() else "Meeting"
 	var box := _ui_text_card(heading, str(meeting.get("day", "")) + " · " + str(meeting.get("time", "")) + " · Phoenix time")
@@ -5782,6 +6658,11 @@ func show_meeting_details(meeting: Dictionary, origin: String = "meetings") -> v
 		style.border_color = GOLD
 		save.add_theme_stylebox_override("normal", style)
 	box.add_child(save)
+	var log_button := _ui_action("Log Attendance", _spot_open_log_form.bind(meeting, {}))
+	box.add_child(log_button)
+	var recent_dates := _spot_most_recent_occurrences(meeting, int(Time.get_unix_time_from_system()))
+	if not recent_dates.is_empty() and _spot_tools.has_entry_for_occurrence(_meeting_key(meeting), recent_dates[0]):
+		box.add_child(_ui_label("Most recent occurrence logged · " + _display_recovery_date(recent_dates[0]), 12, GOLD))
 	box.add_child(_spot_plan_actions("meeting", meeting))
 	box.add_child(_ui_action("More options   ···", _spot_show_meeting_options.bind(meeting)))
 	content.add_child(_ui_label("Confirm current times and any schedule changes with The Spot.", 12, MUTED))
@@ -5808,3 +6689,400 @@ func _spot_finish_meeting_options(overlay: Control, action: Callable) -> void:
 		overlay.queue_free()
 	action.call()
 # SPOT_WEEK_V33_END
+
+# Private native tools. They use a separate versioned local data file.
+func _spot_private_tools_locked() -> bool:
+	if not _spot_tools.locked:
+		return false
+	_ui_text_card("Private tools unavailable", _spot_tools.error_message)
+	return true
+
+func _spot_meeting_log_caption() -> String:
+	if _spot_tools.locked:
+		return "View your private log."
+	var count := _spot_tools.entries_for_week(SpotRecoveryTools.week_start(SpotRecoveryTools.today())).size()
+	var goal := int(_spot_tools.state.goal)
+	return str(count) + (" meeting logged this week" if count == 1 else " meetings logged this week") + (" · goal " + str(goal) if goal > 0 else "")
+
+func _spot_open_current_log() -> void:
+	_spot_log_week = SpotRecoveryTools.week_start(SpotRecoveryTools.today())
+	_spot_log_notice = ""
+	show_meeting_log()
+
+func _spot_shift_log_week(offset: int) -> void:
+	var candidate := SpotRecoveryTools.shift_date(_spot_log_week, offset * 7)
+	var current := SpotRecoveryTools.week_start(SpotRecoveryTools.today())
+	if candidate.is_empty() or candidate > current or candidate < "1900-01-01":
+		return
+	_spot_log_week = candidate
+	_spot_log_notice = ""
+	show_meeting_log()
+
+func show_meeting_log() -> void:
+	_clear("Meeting Log")
+	_spot_add_back_action("My Spot", show_my_spot)
+	_add_page_header("Meeting Log", "Your own record of meetings attended.", "meetings", "")
+	if _spot_private_tools_locked():
+		return
+	var now := int(Time.get_unix_time_from_system())
+	var current := SpotRecoveryTools.week_start(SpotRecoveryTools.today(now))
+	if not SpotRecoveryTools.valid_date(_spot_log_week) or _spot_log_week > current:
+		_spot_log_week = current
+	var week_end := SpotRecoveryTools.shift_date(_spot_log_week, 6)
+	var entries := _spot_tools.entries_for_week(_spot_log_week)
+	var heading := "This Week" if _spot_log_week == current else "Week of " + _display_recovery_date(_spot_log_week)
+	var summary := _ui_text_card(heading, _display_recovery_date(_spot_log_week) + " – " + _display_recovery_date(week_end) + " · Sunday–Saturday · Phoenix time")
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 6)
+	summary.add_child(row)
+	row.add_child(_ui_action("‹ Prior Week", _spot_shift_log_week.bind(-1)))
+	var next := _ui_action("Next Week ›", _spot_shift_log_week.bind(1))
+	next.disabled = _spot_log_week == current
+	row.add_child(next)
+	if _spot_log_week != current:
+		summary.add_child(_ui_action("Back to This Week", _spot_open_current_log))
+	summary.add_child(_ui_label(str(entries.size()) + (" meeting logged" if entries.size() == 1 else " meetings logged"), 24, GOLD))
+	var strip := HBoxContainer.new()
+	strip.add_theme_constant_override("separation", 3)
+	summary.add_child(strip)
+	for index in range(7):
+		var date := SpotRecoveryTools.shift_date(_spot_log_week, index)
+		var count := _spot_tools.entry_count_on(date)
+		var tile := PanelContainer.new()
+		tile.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		var style := _ui_style(Color("#38101B"), 8, 1, 4)
+		if date == SpotRecoveryTools.today(now):
+			style.border_color = GOLD
+		tile.add_theme_stylebox_override("panel", style)
+		tile.tooltip_text = _display_recovery_date(date) + " · " + str(count) + " logged"
+		strip.add_child(tile)
+		var column := VBoxContainer.new()
+		column.alignment = BoxContainer.ALIGNMENT_CENTER
+		column.add_theme_constant_override("separation", 2)
+		tile.add_child(column)
+		var day := _ui_label(str(WEEKDAYS[index]).substr(0, 3), 11, MUTED)
+		day.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		column.add_child(day)
+		var total := _ui_label(str(count), 17, GOLD if count > 0 else TEXT)
+		total.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		column.add_child(total)
+	if _spot_log_week == current:
+		var goal := int(_spot_tools.state.goal)
+		if goal > 0:
+			summary.add_child(_ui_label(str(entries.size()) + " of " + str(goal) + " personal goal" + (" · Goal reached" if entries.size() >= goal else ""), 14, TEXT))
+			var progress := ProgressBar.new()
+			progress.custom_minimum_size.y = 8
+			progress.show_percentage = false
+			progress.max_value = goal
+			progress.value = mini(entries.size(), goal)
+			progress.add_theme_stylebox_override("background", _ui_style(Color("#23080E"), 5, 0))
+			progress.add_theme_stylebox_override("fill", _ui_style(Color("#C5A25B"), 5, 0))
+			summary.add_child(progress)
+		else:
+			summary.add_child(_ui_label("Optional weekly goal · choose what works for you.", 13, MUTED))
+		summary.add_child(_ui_action("Set Weekly Goal" if goal == 0 else "Edit Weekly Goal", _spot_edit_log_goal))
+	summary.add_child(_ui_action("Log a Meeting   +", _spot_open_log_form.bind({}, {})))
+	summary.add_child(_ui_action("Copy Weekly Recap", _spot_open_recap))
+	if not _spot_log_notice.is_empty():
+		content.add_child(_ui_label(_spot_log_notice, 13, GOLD))
+	content.add_child(_ui_label("Meeting History", 20, TEXT))
+	if entries.is_empty():
+		_ui_text_card("No meetings recorded this week", "Add an attended meeting here or log it directly from a meeting's details. Saved future plans do not count as attendance.")
+	var last_date := ""
+	for entry in entries:
+		if last_date != str(entry.date):
+			last_date = str(entry.date)
+			content.add_child(_ui_label(_display_recovery_date(last_date), 17, GOLD))
+		var info := str(entry.get("fellowship", "Not specified"))
+		if info == "Not specified":
+			info = ""
+		if not str(entry.get("time", "")).is_empty():
+			info += (" · " if not info.is_empty() else "") + str(entry.time)
+		var box := _ui_text_card(str(entry.name), info if not info.is_empty() else "Personally recorded")
+		var actions := HBoxContainer.new()
+		actions.add_theme_constant_override("separation", 8)
+		box.add_child(actions)
+		actions.add_child(_ui_action("Edit", _spot_open_log_form.bind({}, entry)))
+		actions.add_child(_ui_action("Remove", _spot_confirm_remove_log.bind(str(entry.id))))
+	content.add_child(_ui_label("Self-reported, not independently verified. The app keeps your log locally and does not upload it. Copy a recap only when you choose to share it.", 12, MUTED))
+
+func _spot_tool_input(placeholder: String, initial: String, maximum: int) -> LineEdit:
+	var field := LineEdit.new()
+	field.placeholder_text = placeholder
+	field.text = initial
+	field.max_length = maximum
+	field.clear_button_enabled = true
+	field.custom_minimum_size.y = 48
+	field.add_theme_stylebox_override("normal", _ui_style(Color("#23080E"), 10, 1, 10))
+	field.add_theme_color_override("font_color", TEXT)
+	field.add_theme_font_size_override("font_size", 15)
+	return field
+
+func _spot_tool_picker(values: Array, selected: String) -> OptionButton:
+	var picker := OptionButton.new()
+	picker.fit_to_longest_item = false
+	picker.clip_text = true
+	picker.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	picker.custom_minimum_size.y = 48
+	picker.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	picker.add_theme_stylebox_override("normal", _ui_style(Color("#23080E"), 10, 1, 10))
+	picker.add_theme_color_override("font_color", TEXT)
+	picker.add_theme_font_size_override("font_size", 15)
+	var popup := picker.get_popup()
+	popup.add_theme_stylebox_override("panel", _ui_style(CARD, 10, 1, 8))
+	popup.add_theme_stylebox_override("hover", _ui_style(Color("#5B1423"), 8, 1, 4))
+	popup.add_theme_color_override("font_color", TEXT)
+	popup.add_theme_font_size_override("font_size", 15)
+	for value in values:
+		picker.add_item(str(value))
+	picker.select(maxi(0, values.find(selected)))
+	return picker
+
+func _spot_most_recent_occurrences(meeting: Dictionary, now: int) -> Array[String]:
+	return SpotRecoveryTools.occurrence_dates(WEEKDAYS.find(str(meeting.get("day", ""))), _meeting_minutes(meeting), now)
+
+func _spot_open_log_form(meeting: Dictionary = {}, entry: Dictionary = {}) -> void:
+	if _spot_tools.locked:
+		_show_update_message("Private tools", _spot_tools.error_message)
+		return
+	_spot_log_form_origin = title_label.text
+	_spot_log_form_scroll = main_scroll.scroll_vertical
+	_spot_log_form_meeting = meeting.duplicate(true)
+	_spot_log_form_entry = entry.duplicate(true)
+	_spot_show_log_form()
+
+func _spot_show_log_form() -> void:
+	_clear("Log Meeting")
+	_spot_add_back_action("Cancel", _spot_return_from_log_form.bind(false))
+	var editing := not _spot_log_form_entry.is_empty()
+	var scheduled := not _spot_log_form_meeting.is_empty() and not editing
+	_add_page_header("Edit Meeting" if editing else "Log a Meeting", "Record a meeting you actually attended.", "meetings", "")
+	var box := _ui_text_card("Attendance details", "")
+	var now := int(Time.get_unix_time_from_system())
+	var date_today := SpotRecoveryTools.today(now)
+	var heading := str(_spot_log_form_entry.get("name", ""))
+	var time_label := str(_spot_log_form_entry.get("time", ""))
+	if scheduled:
+		var parts := _decode_text(str(_spot_log_form_meeting.get("meeting", "Meeting"))).split("|", false)
+		heading = parts[0].strip_edges() if not parts.is_empty() else "Meeting"
+		time_label = str(_spot_log_form_meeting.get("time", ""))
+	box.add_child(_ui_label("Meeting name", 13, GOLD))
+	var name := _spot_tool_input("Meeting name", heading, 100)
+	name.editable = not scheduled
+	box.add_child(name)
+	box.add_child(_ui_label("Date attended · Phoenix time", 13, GOLD))
+	var date_field: LineEdit
+	var date_picker: OptionButton
+	var dates: Array[String] = []
+	if scheduled:
+		dates = _spot_most_recent_occurrences(_spot_log_form_meeting, now)
+		if dates.is_empty():
+			_spot_log_notice = "This published meeting does not have a usable schedule. Log it manually instead."
+			box.add_child(_ui_label(_spot_log_notice, 14, TEXT))
+			box.add_child(_ui_action("Log Manually", func(): _spot_log_form_meeting = {}; _spot_show_log_form()))
+			return
+		date_picker = _spot_tool_picker(dates, dates[0])
+		box.add_child(date_picker)
+		box.add_child(_ui_label("Choose the occurrence you actually attended, not a future meeting.", 12, MUTED))
+	else:
+		var default_date := date_today
+		if _spot_log_form_origin == "Meeting Log" and SpotRecoveryTools.valid_date(_spot_log_week):
+			var selected_week_end := SpotRecoveryTools.shift_date(_spot_log_week, 6)
+			if selected_week_end < date_today:
+				default_date = selected_week_end
+		date_field = _spot_tool_input("YYYY-MM-DD", str(_spot_log_form_entry.get("date", default_date)), 10)
+		box.add_child(date_field)
+		var dates_row := HBoxContainer.new()
+		dates_row.add_theme_constant_override("separation", 8)
+		box.add_child(dates_row)
+		dates_row.add_child(_ui_action("Today", func(): date_field.text = date_today))
+		dates_row.add_child(_ui_action("Yesterday", func(): date_field.text = SpotRecoveryTools.shift_date(date_today, -1)))
+	box.add_child(_ui_label("Time (optional)", 13, GOLD))
+	var time := _spot_tool_input("e.g. 7:00 PM", time_label, 40)
+	time.editable = not scheduled
+	box.add_child(time)
+	box.add_child(_ui_label("Fellowship (optional)", 13, GOLD))
+	var fellowship_value := str(_spot_log_form_entry.get("fellowship", "Not specified"))
+	if scheduled:
+		var meeting_text := str(_spot_log_form_meeting.get("meeting", ""))
+		for value in SpotRecoveryTools.FELLOWSHIPS:
+			if value not in ["Not specified", "Other"] and _meeting_category_matches(meeting_text, value):
+				fellowship_value = value
+				break
+	var fellowship := _spot_tool_picker(SpotRecoveryTools.FELLOWSHIPS, fellowship_value)
+	box.add_child(fellowship)
+	var status := _ui_label("This is your personal record, not verified attendance. Nothing is submitted to The Spot.", 13, MUTED)
+	box.add_child(status)
+	box.add_child(_ui_action("Save Changes" if editing else "Log Attendance", func():
+		var date: String = dates[date_picker.selected] if scheduled else date_field.text.strip_edges()
+		var key := _meeting_key(_spot_log_form_meeting) if scheduled else ""
+		if editing and date == str(_spot_log_form_entry.date) and name.text.strip_edges() == str(_spot_log_form_entry.name) and time.text.strip_edges() == str(_spot_log_form_entry.get("time", "")):
+			key = str(_spot_log_form_entry.get("schedule_key", ""))
+		if not _spot_tools.save_entry(name.text, date, time.text, fellowship.get_item_text(fellowship.selected), int(Time.get_unix_time_from_system()), key, str(_spot_log_form_entry.get("id", ""))):
+			status.text = _spot_tools.error_message
+			return
+		_spot_log_week = SpotRecoveryTools.week_start(date)
+		_spot_log_notice = "Meeting updated." if editing else "Meeting added to your private log."
+		_spot_return_from_log_form(true)
+	))
+	box.add_child(_ui_action("Cancel", _spot_return_from_log_form.bind(false)))
+
+func _spot_return_from_log_form(saved: bool) -> void:
+	var origin := _spot_log_form_origin
+	var previous_scroll := _spot_log_form_scroll
+	if origin == "Meeting Details":
+		var previous_meeting_scroll := _spot_meeting_return_scroll
+		show_meeting_details(_spot_meeting_details_record, _spot_meeting_origin)
+		_spot_meeting_return_scroll = previous_meeting_scroll
+		_spot_restore_page_scroll("Meeting Details", previous_scroll)
+		if saved:
+			_show_update_message("Meeting logged", "Your self-reported attendance is saved in My Spot → Meeting Log.")
+	elif origin == "My Week at The Spot":
+		show_my_week()
+		_spot_restore_page_scroll(origin, previous_scroll)
+		if saved:
+			_show_update_message("Meeting logged", "Your self-reported attendance is saved in My Spot → Meeting Log.")
+	elif origin == "My Spot":
+		show_my_spot()
+		_spot_restore_page_scroll(origin, previous_scroll)
+		if saved:
+			_show_update_message("Meeting logged", "Your self-reported attendance is saved in My Spot → Meeting Log.")
+	else:
+		show_meeting_log()
+
+func _spot_edit_log_goal() -> void:
+	_clear("Meeting Goal")
+	_spot_add_back_action("Meeting Log", show_meeting_log)
+	_add_page_header("Weekly Meeting Goal", "Choose a target that works for you.", "meetings", "")
+	if _spot_private_tools_locked():
+		return
+	var box := _ui_text_card("Optional goal", "A goal is a personal planning tool, not a recovery requirement.")
+	var values: Array = ["No goal"]
+	for index in range(1, 22):
+		values.append(str(index) + (" meeting" if index == 1 else " meetings"))
+	var picker := _spot_tool_picker(values, str(values[int(_spot_tools.state.goal)]))
+	box.add_child(picker)
+	var status := _ui_label("", 13, MUTED)
+	box.add_child(status)
+	box.add_child(_ui_action("Save Goal", func():
+		if not _spot_tools.set_goal(picker.selected):
+			status.text = _spot_tools.error_message
+			return
+		_spot_log_notice = "Weekly goal updated."
+		show_meeting_log()
+	))
+	box.add_child(_ui_action("Cancel", show_meeting_log))
+
+func _spot_open_recap() -> void:
+	var view := _recovery_overlay()
+	if view.is_empty():
+		return
+	var box: VBoxContainer = view.box
+	var overlay: Control = view.overlay
+	box.add_child(_ui_label("Copy Weekly Recap", 22, GOLD))
+	box.add_child(_ui_label("Choose what to copy. Your log is never sent automatically. Other apps may be able to read the clipboard.", 14, TEXT))
+	var details := CheckBox.new()
+	details.text = "Include meeting details"
+	details.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	details.button_pressed = false
+	details.add_theme_color_override("font_color", TEXT)
+	details.custom_minimum_size.y = 44
+	box.add_child(details)
+	var preview := _ui_label(_spot_tools.weekly_recap(_spot_log_week, false, int(Time.get_unix_time_from_system())), 14, MUTED)
+	box.add_child(preview)
+	details.toggled.connect(func(enabled: bool): preview.text = _spot_tools.weekly_recap(_spot_log_week, enabled, int(Time.get_unix_time_from_system())))
+	var status := _ui_label("", 13, GOLD)
+	box.add_child(status)
+	box.add_child(_ui_action("Copy to Clipboard", func():
+		DisplayServer.clipboard_set(preview.text)
+		status.text = "Copied. Paste into a message or document if you choose."
+	))
+	box.add_child(_ui_action("Close", func(): overlay.queue_free()))
+
+func _spot_confirm_remove_log(id: String) -> void:
+	_spot_confirm_private_remove("Remove meeting?", "This removes this attendance entry from your private log.", func():
+		_spot_log_notice = "Meeting removed." if _spot_tools.remove_entry(id) else _spot_tools.error_message
+		show_meeting_log()
+	)
+
+func _spot_confirm_private_remove(caption: String, message: String, action: Callable) -> void:
+	var popup := ConfirmationDialog.new()
+	popup.title = caption
+	popup.dialog_text = message
+	popup.ok_button_text = "Remove"
+	_style_recovery_dialog(popup)
+	popup.confirmed.connect(func():
+		action.call()
+		popup.queue_free()
+	)
+	popup.canceled.connect(popup.queue_free)
+	popup.close_requested.connect(popup.queue_free)
+	add_child(popup)
+	popup.popup_centered()
+
+func show_support_circle() -> void:
+	_clear("Support Circle")
+	_spot_add_back_action("My Spot", show_my_spot)
+	_add_page_header("Support Circle", "Keep your trusted people close.", "my spot", "")
+	if _spot_private_tools_locked():
+		return
+	var introduction := _ui_text_card("Your people", "Save the name and number of a sponsor, trusted friend, family member, or another person you choose. No contact-list permission is needed.")
+	introduction.add_child(_ui_action("Add a Contact   +", _spot_show_contact_form.bind({})))
+	if not _spot_contact_notice.is_empty():
+		content.add_child(_ui_label(_spot_contact_notice, 13, GOLD))
+	if _spot_tools.state.contacts.is_empty():
+		_ui_text_card("No contacts yet", "Add someone you trust to make calling or texting easier.")
+	for item in _spot_tools.state.contacts:
+		var info := str(item.get("role", ""))
+		var box := _ui_text_card(str(item.name), info)
+		box.add_child(_ui_label(str(item.phone), 14, MUTED))
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 8)
+		box.add_child(row)
+		row.add_child(_ui_action("Call", _spot_contact_action.bind("tel", str(item.phone))))
+		row.add_child(_ui_action("Text", _spot_contact_action.bind("sms", str(item.phone))))
+		var management := HBoxContainer.new()
+		management.add_theme_constant_override("separation", 8)
+		box.add_child(management)
+		management.add_child(_ui_action("Edit", _spot_show_contact_form.bind(item)))
+		management.add_child(_ui_action("Remove", _spot_confirm_remove_contact.bind(str(item.id))))
+	content.add_child(_ui_label("The app does not upload your contacts or send messages automatically. Calling or texting opens your device's phone or messaging app. This is not an emergency or crisis service.", 12, MUTED))
+
+func _spot_show_contact_form(contact: Dictionary = {}) -> void:
+	_clear("Edit Support Contact")
+	_spot_add_back_action("Support Circle", show_support_circle)
+	_add_page_header("Add Contact" if contact.is_empty() else "Edit Contact", "Saved privately by you.", "my spot", "")
+	if _spot_private_tools_locked():
+		return
+	var box := _ui_text_card("Contact details", "")
+	box.add_child(_ui_label("Name", 13, GOLD))
+	var person := _spot_tool_input("Name", str(contact.get("name", "")), 80)
+	box.add_child(person)
+	box.add_child(_ui_label("Relationship (optional)", 13, GOLD))
+	var role := _spot_tool_input("Sponsor, friend, family…", str(contact.get("role", "")), 60)
+	box.add_child(role)
+	box.add_child(_ui_label("Phone number", 13, GOLD))
+	var phone := _spot_tool_input("Phone number, including country code if needed", str(contact.get("phone", "")), 32)
+	phone.virtual_keyboard_type = LineEdit.KEYBOARD_TYPE_PHONE
+	box.add_child(phone)
+	var status := _ui_label("Only enter contact information you are comfortable keeping in the app.", 13, MUTED)
+	box.add_child(status)
+	box.add_child(_ui_action("Save Contact", func():
+		if not _spot_tools.save_contact(person.text, role.text, phone.text, str(contact.get("id", ""))):
+			status.text = _spot_tools.error_message
+			return
+		_spot_contact_notice = "Contact saved."
+		show_support_circle()
+	))
+	box.add_child(_ui_action("Cancel", show_support_circle))
+
+func _spot_contact_action(kind: String, number: String) -> void:
+	var uri := SpotRecoveryTools.contact_uri(kind, number)
+	if uri.is_empty() or OS.shell_open(uri) != OK:
+		_show_update_message("Unable to open", "Your device could not open the " + ("phone app." if kind == "tel" else "messaging app."))
+
+func _spot_confirm_remove_contact(id: String) -> void:
+	_spot_confirm_private_remove("Remove contact?", "Remove this person from your Support Circle? This does not modify your device contacts.", func():
+		_spot_contact_notice = "Contact removed." if _spot_tools.remove_contact(id) else _spot_tools.error_message
+		show_support_circle()
+	)

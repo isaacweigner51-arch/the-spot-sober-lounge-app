@@ -58,14 +58,23 @@ static func _add_card(parent: Container, title: String, details: String, texture
 	poster.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	poster.hide()
 	box.add_child(poster)
-	var size_poster := func() -> void:
-		var width := maxf(box.size.x, 1.0)
-		poster.custom_minimum_size.y = ceilf(
-		width * float(texture.get_height()) / float(texture.get_width())
-	)
+	# A member may switch tabs before the first deferred layout pass.
+	# Store instance IDs rather than capturing controls that can be freed.
+	var size_poster := _size_poster.bind(box.get_instance_id(), poster.get_instance_id(), texture)
 	box.resized.connect(size_poster)
 	size_poster.call_deferred()
 	toggle.pressed.connect(func() -> void:
 		poster.visible = not poster.visible
 		toggle.text = "Hide Flyer" if poster.visible else "View Flyer"
 	)
+
+
+static func _size_poster(box_id: int, poster_id: int, texture: Texture2D) -> void:
+	var box := instance_from_id(box_id) as VBoxContainer
+	var poster := instance_from_id(poster_id) as TextureRect
+	if not is_instance_valid(box) or not is_instance_valid(poster) or box.is_queued_for_deletion() or poster.is_queued_for_deletion():
+		return
+	if texture == null or texture.get_width() <= 0:
+		return
+	var width := maxf(box.size.x, 1.0)
+	poster.custom_minimum_size.y = ceilf(width * float(texture.get_height()) / float(texture.get_width()))
